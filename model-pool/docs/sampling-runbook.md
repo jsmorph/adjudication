@@ -4,7 +4,7 @@ This runbook starts with OpenRouter root-model sampling and ends with a JSONL po
 
 ## Scope
 
-The sampling frame is the OpenRouter model catalog from `/api/v1/models`.  A root model is an OpenRouter model ID, such as `deepseek/deepseek-v4-flash`.  A model variant is one provider endpoint row from `/api/v1/models/{author}/{slug}/endpoints`.
+The sampling frame is the OpenRouter model catalog from `/api/v1/models`.  A root model is an OpenRouter model ID, such as `deepseek/deepseek-v4-flash`.  Root sampling draws from one ID per endpoint list: suffixed IDs such as `:batch` and `:tee`, and `~...-latest` aliases, can share another ID's `links.details` endpoint URL, and `tools/model_inventory.py` keeps only the first ID in sorted order for each URL.  A model variant is one provider endpoint row from `/api/v1/models/{author}/{slug}/endpoints`.
 
 Endpoint variants remain separate evaluation units.  Preserve provider, endpoint tag, quantization, context limits, supported parameters, pricing, status fields, and raw OpenRouter JSON.  Treat `quantization: "unknown"` as endpoint-specific unknown state, because two unknown-quantization endpoints can differ in provider, serving engine, limits, wrappers, or behavior.
 
@@ -42,7 +42,28 @@ uv run --script tools/run_end_to_end.py \
   --pool-size 5
 ```
 
-The default runner shape is a small test run.  Increase `--eval-trials`, `--gene-count`, `--samples-per-gene`, and `--pool-size` for a production pool.  The runner caps PCA dimensions to the available embedding rows unless `--strict-pca-dimensions` is set.  The eval stage uses `--timeout` per request and `--eval-no-progress-timeout` per variant child process.
+The default runner shape is a small test run.  Increase `--eval-trials`, `--gene-count`, `--samples-per-gene`, and `--pool-size` for a production pool.  The runner caps PCA dimensions to the available embedding rows unless `--strict-pca-dimensions` is set.  The eval stage uses `--timeout` per request, default 900 seconds to match the runtime's council turn, and `--eval-no-progress-timeout` per variant child process.
+
+The runner's stages are `inventory`, `prefilter`, `gate`, `eval`, `filter`, `genes`, `pca`, `clusters`, `aggregate`, and `pool`.  The `prefilter` stage sends no model request.  It keeps an endpoint whose `supported_parameters` include `max_tokens`, `tools`, and `tool_choice`, whose `context_length` is at least `--min-context-tokens` (128000), whose `max_completion_tokens` is absent or at least `--min-completion-tokens` (16384), and whose modalities include text input and text output.  The pool scripts send these three with `provider.require_parameters`, so OpenRouter would reject an endpoint that lacks one, and they send no `temperature` or `response_format`, as Pi does not.  Pi council members and ADC Pi jurors need tools, a 128000-token context, and 16384 output tokens.  The `gate` stage runs the `tool_record` questions in function mode and keeps an endpoint only if every question completed with no provider error and with structured `list_evidence` and `read_evidence` calls.  The `eval` stage then runs the other questions on the gate survivors.  Each stage writes `removed_variants.jsonl` with the reason for each removal.
+
+Measure the endpoint yield before spending on inference: run with `--stop-after prefilter`, read `prefilter/summary.json`, and repeat with a larger `--root-count` under a new `--run-id` until the prefilter keeps enough endpoints.  The pool sampler needs at least `--pool-size` equivalence classes among the filter survivors when `--pool-without-replacement` is set.  ADC draws juror personas from the pool without replacement and needs 10 records for its default jury selection panel and 16 for a 12-juror case.
+
+```bash
+uv run --script tools/run_end_to_end.py \
+  --run-id e2e-YYYYMMDDTHHMMSSZ \
+  --root-count N \
+  --root-seed S \
+  --eval-trials 1 \
+  --gene-count 4 \
+  --samples-per-gene 3 \
+  --pca-dimensions 3 \
+  --min-k 3 \
+  --max-k 10 \
+  --pool-size 25 \
+  --pool-without-replacement \
+  --pool-max-output-price 50 \
+  --jobs 8
+```
 
 ## Root Sampling
 
@@ -63,7 +84,10 @@ seed = 2
 
 models = json.loads(catalog_path.read_text())["data"]
 exclude = set(json.loads(exclude_summary_path.read_text())["model_roots"])
-ordered = sorted(model["id"] for model in models)
+frame = {}
+for model in sorted(models, key=lambda item: item["id"]):
+    frame.setdefault((model.get("links") or {}).get("details") or model["id"], model["id"])
+ordered = sorted(frame.values())
 eligible = [model_id for model_id in ordered if model_id not in exclude]
 
 sample = sorted(random.Random(seed).sample(eligible, sample_size))
@@ -117,7 +141,7 @@ uv run --script tools/run_variant_batch.py \
   --timeout 90
 ```
 
-The batch runner writes one model-spec file per variant and one run directory per attempted variant.  It writes progress rows as variants finish and resumes completed variants if `progress.jsonl` already exists.  A timed-out variant stays in the eval records, and the filtering stage removes it before gene inference.  A child crash or scoring failure still makes the batch fail because it indicates an eval-tool failure rather than an endpoint timeout.
+Add `--jobs N` to evaluate N variants at the same time and `--tool-mode function` to send real function tools for the `tool_record` questions.  The batch runner writes one model-spec file per variant and one run directory per attempted variant.  It writes progress rows as variants finish and resumes completed variants if `progress.jsonl` already exists.  A timed-out variant stays in the eval records, and the filtering stage removes it before gene inference.  A child crash or scoring failure still makes the batch fail because it indicates an eval-tool failure rather than an endpoint timeout.
 
 Expected files:
 
@@ -381,7 +405,7 @@ uv run --script tools/run_first_gene_inference_embeddings.py \
   --out results/gene-1-inference-embeddings-YYYYMMDDTHHMMSSZ
 ```
 
-Repeat for each gene index in `sampled-genes.json`.  Use distinct output directories for each gene.  The default request parameters are `temperature: 0.7`, `top_p: 1.0`, and `max_tokens: 512`.
+Repeat for each gene index in `sampled-genes.json`.  Use distinct output directories for each gene.  `--jobs N` runs N completions at the same time and still writes records in endpoint and sample order.  The only request parameter is `max_tokens`, default 16384, so each endpoint answers at its provider's default temperature.
 
 The current script expects every survivor row to have a non-empty `endpoint_tag`; it builds `provider.only` from that field.  It also writes `persona_id: "generic"` regardless of the persona path.  Keep this stage to the single generic persona unless the script is changed and the change is recorded.
 
@@ -517,6 +541,8 @@ Sampling is with replacement by default after deduplication.  Duplicate rows can
 
 Add `--without-replacement` when the pool must contain each row from the sampling frame at most once.  With the default equivalent-endpoint deduplication, the sampling frame is the representative set, so `--pool-size` cannot exceed the number of equivalence classes.  The command fails before writing output when `--pool-size` is larger than the available frame.
 
+Add `--max-output-price D` to drop endpoints whose output price exceeds D dollars per million tokens, or is unknown, before deduplication.  The end-to-end runner passes `--pool-max-output-price` to this option.  The current pools use 50.  A Pi council member used 50,000 to 100,000 input tokens in one AAR case, and the endpoints above that limit, such as gpt-5.2-pro at $168 output and $21 input per million, cost several dollars per member at that use.
+
 Verify the sampled pool.
 
 ```bash
@@ -553,6 +579,12 @@ print({
 })
 PY
 ```
+
+## Council Replay Check
+
+Replay each sampled record as a Pi council member before installing the pool.  The gate tests direct function tools on short prompts.  A council member calls tools through the Pi `mcp` wrapper on a long case record, and a model can pass the gate and fail there: in the 2026-12-11 pool, qwen3-coder-flash at Alibaba wrote its `mcp` call as plain-text markup, and Pi stopped with no vote.  Run `aar council-replay --basis snapshot` from `arb/` once per record against one saved council turn, with the record as `--config` and its `persona.path` made absolute.  A record passes when `result.json` has `status: ok` and a vote.  The 2026-12-11 check used `council-turns/turn-000009-C1` from an AAR run of `examples/ukraine-mineral-deal-clear` and cost $2.58 for 25 records.
+
+To replace a failed record, rerun the sampler with the same input, seed, and options and `--pool-size` one larger.  The pool size sets only the number of draws, so the first draws are unchanged and the last one is new.  Drop the failed record, replay the new one, and record both in the run notes.
 
 ## Run Record
 

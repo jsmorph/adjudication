@@ -11,13 +11,21 @@ import os
 import re
 import signal
 import subprocess
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from run_eval import BUDGET_EXIT_CODE  # noqa: E402
+
 TIMEOUT_EXIT_CODE = 124
 STOP_EXIT_CODE = 130
+PRINT_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -81,7 +89,8 @@ def send_event(kind: str, **data: object) -> None:
         "kind": kind,
         **data,
     }
-    print(json.dumps(payload, sort_keys=True), flush=True)
+    with PRINT_LOCK:
+        print(json.dumps(payload, sort_keys=True), flush=True)
 
 
 def summarize_variant(run_dir: Path) -> dict:
@@ -97,7 +106,9 @@ def summarize_variant(run_dir: Path) -> dict:
             out.update(
                 {
                     "model": model,
+                    "n": ops.get("n", 0),
                     "completed_count": ops.get("completed_count", 0),
+                    "tool_call_failure_count": ops.get("tool_call_failure_count", 0),
                     "provider_error_count": ops.get("provider_error_count", 0),
                     "timeout_count": ops.get("timeout_count", 0),
                     "context_limit_error_count": ops.get("context_limit_error_count", 0),
@@ -274,12 +285,14 @@ def run_command(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run adjudication evals over OpenRouter endpoint variants one variant at a time.")
+    ap = argparse.ArgumentParser(description="Run adjudication evals over OpenRouter endpoint variants.")
     ap.add_argument("--variants", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--questions", default="sets/core20/questions.jsonl")
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=90)
+    ap.add_argument("--tool-mode", choices=["context", "function"], default="context")
+    ap.add_argument("--jobs", type=int, default=1, help="Variants to evaluate at the same time.")
     ap.add_argument("--no-progress-timeout", type=int)
     ap.add_argument("--variant-timeout", type=int)
     args = ap.parse_args()
@@ -299,6 +312,8 @@ def main() -> int:
     expected_rows = len(items) * args.trials
     if args.timeout < 1:
         raise SystemExit("--timeout must be positive")
+    if args.jobs < 1:
+        raise SystemExit("--jobs must be positive")
     if args.no_progress_timeout is None:
         args.no_progress_timeout = max(args.timeout * 2, 180)
     if args.no_progress_timeout < 1:
@@ -314,13 +329,8 @@ def main() -> int:
     runs_dir.mkdir(parents=True, exist_ok=True)
 
     stop_file = out_dir / "STOP"
-    active_pid = out_dir / "ACTIVE_PID"
     state_path = out_dir / "progress.jsonl"
     summary_csv = out_dir / "variant_summary.csv"
-    try:
-        active_pid.unlink()
-    except FileNotFoundError:
-        pass
 
     prior_by_index: dict[int, dict] = {}
     if state_path.exists():
@@ -344,37 +354,45 @@ def main() -> int:
         expected_rows_per_variant=expected_rows,
         questions=display_path(questions_path),
         trials=args.trials,
+        tool_mode=args.tool_mode,
+        jobs=args.jobs,
         request_timeout=args.timeout,
         no_progress_timeout=args.no_progress_timeout,
         variant_timeout=args.variant_timeout,
     )
 
-    completed = len(prior_by_index)
-    succeeded = sum(1 for row in prior_by_index.values() if row.get("run_exit_code") == 0)
-    failed = sum(1 for row in prior_by_index.values() if row.get("run_exit_code") not in (None, 0))
+    lock = threading.Lock()
+    halt = threading.Event()
+    state = {
+        "completed": len(prior_by_index),
+        "succeeded": sum(1 for row in prior_by_index.values() if row.get("run_exit_code") == 0),
+        "failed": sum(1 for row in prior_by_index.values() if row.get("run_exit_code") not in (None, 0)),
+        "budget_stopped": False,
+    }
     summaries: list[dict] = [prior_by_index[i] for i in sorted(prior_by_index)]
 
-    for index, spec in enumerate(variants, 1):
-        if index in prior_by_index:
-            continue
-
+    def run_variant(index: int, spec: dict) -> None:
         provider = spec.get("provider_name") or "unknown-provider"
         tag = spec.get("endpoint_tag") or "unknown-endpoint"
         quant = spec.get("quantization") or "unknown"
         model_id = spec.get("openrouter_model_id") or "unknown-model"
         variant_label = f"{index:02d}/{len(variants)} {model_id} @ {provider} ({tag}, {quant})"
 
+        if halt.is_set():
+            return
         if stop_file.exists():
-            send_event(
-                "run_stopped",
-                completed_variants=completed,
-                total_variants=len(variants),
-                succeeded=succeeded,
-                failed=failed,
-                next_variant=variant_label,
-                stop_file=display_path(stop_file),
-            )
-            break
+            halt.set()
+            with lock:
+                send_event(
+                    "run_stopped",
+                    completed_variants=state["completed"],
+                    total_variants=len(variants),
+                    succeeded=state["succeeded"],
+                    failed=state["failed"],
+                    next_variant=variant_label,
+                    stop_file=display_path(stop_file),
+                )
+            return
 
         spec_path = specs_dir / f"{index:02d}-{safe_part(model_id)}-{safe_part(provider)}-{safe_part(tag)}.json"
         spec_path.write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n")
@@ -382,6 +400,8 @@ def main() -> int:
         raw_path = variant_dir / "raw_results.jsonl"
         log_path = variant_dir / "run_eval.log"
 
+        with lock:
+            completed = state["completed"]
         send_event(
             "variant_started",
             completed_variants=completed,
@@ -405,11 +425,13 @@ def main() -> int:
             str(args.trials),
             "--timeout",
             str(args.timeout),
+            "--tool-mode",
+            args.tool_mode,
         ]
         result = run_command(
             cmd,
             ROOT,
-            active_pid,
+            variant_dir / "ACTIVE_PID",
             stop_file,
             raw_path,
             log_path,
@@ -423,31 +445,36 @@ def main() -> int:
         code = result.exit_code
         variant_status = result.status
         if code == STOP_EXIT_CODE:
-            send_event(
-                "run_stopped",
-                completed_variants=completed,
-                total_variants=len(variants),
-                succeeded=succeeded,
-                failed=failed,
-                stopped_during=variant_label,
-                stop_file=display_path(stop_file),
-            )
-            break
+            halt.set()
+            with lock:
+                send_event(
+                    "run_stopped",
+                    completed_variants=state["completed"],
+                    total_variants=len(variants),
+                    succeeded=state["succeeded"],
+                    failed=state["failed"],
+                    stopped_during=variant_label,
+                    stop_file=display_path(stop_file),
+                )
+            return
+        if code == BUDGET_EXIT_CODE:
+            halt.set()
+            with lock:
+                state["budget_stopped"] = True
+                send_event("budget_stop", current_variant=variant_label, log_path=display_path(log_path), tail=tail_lines(log_path, 4))
+            return
 
+        scored = False
         if code == 0:
             score_cmd = ["uv", "run", "tools/score_eval.py", "score", "--run", display_path(variant_dir), "--questions", display_path(questions_path)]
             score = subprocess.run(score_cmd, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if score.returncode != 0:
-                failed += 1
                 variant_status = "score_failed"
                 send_event("score_failed", current_variant=variant_label, exit_code=score.returncode, output=score.stdout[-2000:])
             else:
-                succeeded += 1
+                scored = True
                 variant_status = "scored"
-        else:
-            failed += 1
 
-        completed += 1
         summary = {
             "index": index,
             "openrouter_model_id": model_id,
@@ -460,21 +487,34 @@ def main() -> int:
             "variant_status": variant_status,
             "timeout_kind": result.timeout_kind,
             "elapsed_seconds": result.elapsed_seconds,
+            "tool_mode": args.tool_mode,
             **summarize_variant(variant_dir),
         }
-        summaries.append(summary)
-        with state_path.open("a") as f:
-            f.write(json.dumps(summary, sort_keys=True) + "\n")
-        send_event(
-            "variant_finished",
-            completed_variants=completed,
-            total_variants=len(variants),
-            succeeded=succeeded,
-            failed=failed,
-            current_variant=variant_label,
-            **summary,
-        )
+        with lock:
+            state["completed"] += 1
+            if scored:
+                state["succeeded"] += 1
+            else:
+                state["failed"] += 1
+            summaries.append(summary)
+            with state_path.open("a") as f:
+                f.write(json.dumps(summary, sort_keys=True) + "\n")
+            send_event(
+                "variant_finished",
+                completed_variants=state["completed"],
+                total_variants=len(variants),
+                succeeded=state["succeeded"],
+                failed=state["failed"],
+                current_variant=variant_label,
+                **summary,
+            )
 
+    pending = [(index, spec) for index, spec in enumerate(variants, 1) if index not in prior_by_index]
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for future in [pool.submit(run_variant, index, spec) for index, spec in pending]:
+            future.result()
+
+    summaries.sort(key=lambda row: row["index"])
     if summaries:
         fieldnames = sorted({key for row in summaries for key in row})
         with summary_csv.open("w", newline="") as f:
@@ -482,22 +522,27 @@ def main() -> int:
             writer.writeheader()
             writer.writerows(summaries)
 
+    completed = state["completed"]
     final = {
         "finished_at": dt.datetime.now(dt.UTC).isoformat(),
         "run_dir": display_path(out_dir),
         "total_variants": len(variants),
         "completed_variants": completed,
-        "succeeded": succeeded,
-        "failed": failed,
+        "succeeded": state["succeeded"],
+        "failed": state["failed"],
         "timed_out": sum(1 for row in summaries if row_timed_out(row)),
         "score_failed": sum(1 for row in summaries if row_score_failed(row)),
         "command_failed": sum(1 for row in summaries if row_command_failed(row)),
         "stopped": stop_file.exists() and completed < len(variants),
+        "budget_stopped": state["budget_stopped"],
         "stop_file": display_path(stop_file),
         "summary_csv": display_path(summary_csv),
     }
-    (out_dir / "summary.json").write_text(json.dumps(final, indent=2, sort_keys=True) + "\n")
+    if completed == len(variants):
+        (out_dir / "summary.json").write_text(json.dumps(final, indent=2, sort_keys=True) + "\n")
     send_event("run_finished", **final)
+    if final["budget_stopped"]:
+        return BUDGET_EXIT_CODE
     if final["stopped"]:
         return STOP_EXIT_CODE
     return 1 if final["command_failed"] or final["score_failed"] else 0

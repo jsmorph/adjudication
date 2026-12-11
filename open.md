@@ -21,17 +21,6 @@ The [review findings](review.md#2026-11-12) record source evidence and test resu
 
 ## Deferred by decision
 
-### Refresh the council pool
-
-`common/data/personas/pool.jsonl` was updated in Git on 2026-07-09.  Nineteen days later
-one of its endpoints had been withdrawn upstream and three of its 25 seats do not
-advertise tool use at all, so they cannot complete a council opportunity.  In two
-live runs, seven of ten seated members failed.
-
-Deferred at your instruction, 2026-07-28: "nothing now".  Refreshing means a live
-run of the model-pool pipeline against OpenRouter and OpenAI, which costs real
-API spend.
-
 ### The vote threshold when council members fail
 
 ARB fixes `required_votes_for_decision` at case start and never adjusts it.  When
@@ -55,45 +44,6 @@ with ADC's.
 Deferred at your instruction, 2026-07-28: "let's not address that jury stuff
 now".  Changing ARB's rule would also invalidate the current decision-rule proofs,
 which would need reworking.
-
-### Preflight does not test tool use
-
-`checkCouncilSeatAvailable` sends a 16-token "reply ready" completion, and
-`createCouncilAvailabilityResponse` passes `nil` for the `tools` argument at
-`council_preflight.go:163`.  The provider block sets `require_parameters: true`
-with `allow_fallbacks: false`, so OpenRouter routes only to providers supporting
-every parameter in the request.  With no `tools` in the preflight request the
-constraint is trivially satisfied and a text-only endpoint seats cleanly, then
-fails at the first `submit_council_vote` with `404 No endpoints found that support
-tool use` — after the entire merits phase has run.
-
-The pool record already carries the answer.  `variant.supported_parameters`
-records whether an endpoint advertises `tools`, and across both test runs that
-field predicted every tool-use 404 with no false positives:
-
-| Run | Seat | Endpoint | `tools` | Outcome |
-|---|---|---|---|---|
-| ex03 | C1 | `xai` | no | 404 |
-| ex03 | C3 | `nebius/fp4` | no | 404 |
-| ex03 | C5 | `digitalocean` | yes | voted |
-| clerk | C1 | `digitalocean` | yes | voted |
-| clerk | C2 | `xai` | no | 404 |
-| clerk | C5 | `siliconflow/fp8` | no | 404 |
-
-The two `nemotron-3-super-120b-a12b` rows are the same model on different
-endpoints, one failing and one voting, which is the endpoint-as-unit thesis
-confirmed by a live failure.  Three of 25 pool seats are affected.
-
-A local filter on `'tools' in variant.supported_parameters` would cost no API
-calls and move the failure from deliberation to seat selection, where a
-replacement is free.  It would not catch endpoints whose capability changed since
-inventory, which is what a live probe with a tool stub would add at the cost of
-one request per candidate seat.
-
-Deprioritized 2026-07-28 on your rationale that council failures are normal and
-should be managed rather than heavily prevented, "within reason".  Recorded
-because the filter is close to free; the live probe is the part that is arguably
-beyond "within reason".
 
 ### Council failure modes that capability screening would not catch
 

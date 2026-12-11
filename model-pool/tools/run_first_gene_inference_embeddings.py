@@ -15,12 +15,16 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from run_eval import (  # noqa: E402
+    BUDGET_EXIT_CODE,
+    MAX_OUTPUT_TOKENS,
+    OpenRouterBudgetError,
     OpenRouterHTTPError,
     attach_openrouter_error_meta,
     attach_request_spec_meta,
@@ -32,7 +36,7 @@ from run_eval import (  # noqa: E402
     response_meta,
 )
 
-REQUEST_PARAMETER_KEYS = ("temperature", "top_p", "max_tokens")
+REQUEST_PARAMETER_KEYS = ("max_tokens",)
 
 
 def utc_now() -> str:
@@ -126,24 +130,14 @@ def openrouter_completion_once(spec: dict, persona: str, gene: str, request_para
 
 
 def retry_after_seconds(exc: Exception) -> float | None:
-    if not isinstance(exc, OpenRouterHTTPError):
-        return None
-    body = exc.body_json
-    if not isinstance(body, dict):
-        return None
-    error = body.get("error")
-    if not isinstance(error, dict):
-        return None
-    metadata = error.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
-    value = metadata.get("retry_after_seconds")
-    if isinstance(value, (int, float)) and value >= 0:
-        return float(value)
+    if isinstance(exc, OpenRouterHTTPError):
+        return exc.retry_after
     return None
 
 
 def retryable_completion_error(exc: Exception) -> bool:
+    if isinstance(exc, OpenRouterBudgetError):
+        return False
     error_type = classify_error(exc)
     if error_type in {"rate_limit", "timeout"}:
         return True
@@ -236,6 +230,37 @@ def error_row(base: dict, status: str, exc: Exception) -> dict:
     return {**base, "status": status, "response_text": "", "embedding": None, "metadata": meta}
 
 
+def sample_record(base: dict, spec: dict, persona: str, gene: str, request_params: dict, args: argparse.Namespace) -> dict:
+    try:
+        response_text, metadata = openrouter_completion(
+            spec,
+            persona,
+            gene,
+            request_params,
+            args.timeout,
+            args.completion_attempts,
+            args.retry_sleep,
+        )
+    except OpenRouterBudgetError:
+        raise
+    except Exception as exc:
+        return error_row(base, "completion_error", exc)
+    if not response_text.strip():
+        # A reasoning model can spend the whole token limit before writing text.
+        # The embedding of an empty string says nothing about the model.
+        metadata["error_type"] = "empty_response"
+        metadata["error_message"] = f"reply has no text (finish_reason {metadata.get('finish_reason')})"
+        return {**base, "status": "completion_error", "response_text": "", "embedding": None, "metadata": metadata}
+    try:
+        embedding, embedding_meta = embedding_request(response_text, args.embedding_model, args.timeout)
+    except Exception as exc:
+        metadata["embedding_error_type"] = classify_error(exc)
+        metadata["embedding_error_message"] = str(exc)
+        return {**base, "status": "embedding_error", "response_text": response_text, "embedding": None, "metadata": metadata}
+    metadata.update(embedding_meta)
+    return {**base, "status": "ok", "response_text": response_text, "embedding": embedding, "metadata": metadata}
+
+
 def record_key(row: dict) -> tuple[str, str]:
     endpoint = row.get("endpoint_variant_id")
     if endpoint in (None, ""):
@@ -246,7 +271,7 @@ def record_key(row: dict) -> tuple[str, str]:
 def reusable_record(row: dict | None) -> bool:
     if not isinstance(row, dict):
         return False
-    return row.get("status") == "ok" and isinstance(row.get("embedding"), list)
+    return row.get("status") == "ok" and isinstance(row.get("embedding"), list) and bool(str(row.get("response_text") or "").strip())
 
 
 def main() -> int:
@@ -259,12 +284,11 @@ def main() -> int:
     parser.add_argument("--gene-index", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--embedding-model", default="text-embedding-3-small")
-    parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top-p", type=float, default=1.0)
-    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--max-tokens", type=int, default=MAX_OUTPUT_TOKENS)
     parser.add_argument("--completion-attempts", type=int, default=3)
     parser.add_argument("--retry-sleep", type=float, default=2.0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--jobs", type=int, default=1, help="Completions to run at the same time.")
     args = parser.parse_args()
 
     if not load_openrouter_key():
@@ -275,6 +299,8 @@ def main() -> int:
         raise RuntimeError("--completion-attempts must be positive")
     if args.retry_sleep < 0:
         raise RuntimeError("--retry-sleep cannot be negative")
+    if args.jobs < 1:
+        raise RuntimeError("--jobs must be positive")
 
     variants_path = ROOT / args.variants
     genes_path = ROOT / args.genes
@@ -298,7 +324,7 @@ def main() -> int:
     if not variants:
         raise RuntimeError(f"{variants_path}: no variants found")
 
-    requested_params = {"temperature": args.temperature, "top_p": args.top_p, "max_tokens": args.max_tokens}
+    requested_params = {"max_tokens": args.max_tokens}
     run_id = out.name
     expected = len(variants) * args.samples
     records_path = out / "records.jsonl"
@@ -324,105 +350,97 @@ def main() -> int:
         "embedding_model": args.embedding_model,
         "completion_attempts": args.completion_attempts,
         "retry_sleep_seconds": args.retry_sleep,
+        "jobs": args.jobs,
         "resume": args.resume,
         "records_path": display_path(records_path),
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps({"event": "started", "run_id": run_id, "expected": expected, "out": str(out)}, sort_keys=True), flush=True)
 
-    rows: list[dict] = []
+    records: dict[tuple[int, int], dict] = {}
+    tasks: list[tuple[dict, dict, dict]] = []
     reused_records = 0
-    with temp_records_path.open("w") as handle:
-        completed = 0
-        for variant_order, row in enumerate(variants, 1):
-            spec = spec_from_variant(row)
-            request_params, omitted_request_params = request_params_from_variant(row, requested_params)
-            for sample_index in range(1, args.samples + 1):
-                base = {
-                    "run_id": run_id,
-                    "created_at": utc_now(),
-                    "gene_index": args.gene_index,
-                    "gene": gene,
-                    "gene_sha256": hashlib.sha256(gene.encode()).hexdigest(),
-                    "persona_id": "generic",
-                    "persona_path": display_path(persona_path),
-                    "variant_order": variant_order,
-                    "combined_index": row.get("combined_index"),
-                    "endpoint_variant_id": row.get("endpoint_variant_id"),
-                    "openrouter_model_id": row.get("openrouter_model_id"),
-                    "provider_name": row.get("provider_name"),
-                    "endpoint_tag": row.get("endpoint_tag"),
-                    "quantization": row.get("quantization"),
-                    "sample_index": sample_index,
-                    "request_parameters": request_params,
-                    "requested_request_parameters": requested_params,
-                    "omitted_request_parameters": omitted_request_params,
-                    "embedding_model": args.embedding_model,
-                }
-                prior = prior_records.get(record_key(base))
-                if reusable_record(prior):
-                    record = prior
-                    reused_records += 1
-                else:
-                    try:
-                        response_text, metadata = openrouter_completion(
-                            spec,
-                            persona,
-                            gene,
-                            request_params,
-                            args.timeout,
-                            args.completion_attempts,
-                            args.retry_sleep,
-                        )
-                    except Exception as exc:
-                        record = error_row(base, "completion_error", exc)
-                    else:
-                        try:
-                            embedding, embedding_meta = embedding_request(response_text, args.embedding_model, args.timeout)
-                        except Exception as exc:
-                            metadata["embedding_error_type"] = classify_error(exc)
-                            metadata["embedding_error_message"] = str(exc)
-                            record = {
-                                **base,
-                                "status": "embedding_error",
-                                "response_text": response_text,
-                                "embedding": None,
-                                "metadata": metadata,
-                            }
-                        else:
-                            metadata.update(embedding_meta)
-                            record = {
-                                **base,
-                                "status": "ok",
-                                "response_text": response_text,
-                                "embedding": embedding,
-                                "metadata": metadata,
-                            }
-                rows.append(record)
-                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-                handle.flush()
-                completed += 1
-                print(
-                    json.dumps(
-                        {
-                            "event": "progress",
-                            "completed": completed,
-                            "expected": expected,
-                            "combined_index": row.get("combined_index"),
-                            "sample_index": sample_index,
-                            "status": record["status"],
-                            "reused": record is prior,
-                        },
-                        sort_keys=True,
-                    ),
-                    flush=True,
-                )
+    for variant_order, row in enumerate(variants, 1):
+        spec = spec_from_variant(row)
+        request_params, omitted_request_params = request_params_from_variant(row, requested_params)
+        for sample_index in range(1, args.samples + 1):
+            base = {
+                "run_id": run_id,
+                "created_at": utc_now(),
+                "gene_index": args.gene_index,
+                "gene": gene,
+                "gene_sha256": hashlib.sha256(gene.encode()).hexdigest(),
+                "persona_id": "generic",
+                "persona_path": display_path(persona_path),
+                "variant_order": variant_order,
+                "combined_index": row.get("combined_index"),
+                "endpoint_variant_id": row.get("endpoint_variant_id"),
+                "openrouter_model_id": row.get("openrouter_model_id"),
+                "provider_name": row.get("provider_name"),
+                "endpoint_tag": row.get("endpoint_tag"),
+                "quantization": row.get("quantization"),
+                "sample_index": sample_index,
+                "request_parameters": request_params,
+                "requested_request_parameters": requested_params,
+                "omitted_request_parameters": omitted_request_params,
+                "embedding_model": args.embedding_model,
+            }
+            prior = prior_records.get(record_key(base))
+            if reusable_record(prior):
+                records[(variant_order, sample_index)] = prior
+                reused_records += 1
+            else:
+                tasks.append((base, spec, request_params))
 
+    budget_error: OpenRouterBudgetError | None = None
+    with temp_records_path.open("w") as handle, ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for record in records.values():
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        completed = len(records)
+        futures = {
+            pool.submit(sample_record, base, spec, persona, gene, request_params, args): base
+            for base, spec, request_params in tasks
+        }
+        for future in as_completed(futures):
+            if future.cancelled():
+                continue
+            base = futures[future]
+            try:
+                record = future.result()
+            except OpenRouterBudgetError as exc:
+                if budget_error is None:
+                    budget_error = exc
+                    for pending in futures:
+                        pending.cancel()
+                continue
+            records[(base["variant_order"], base["sample_index"])] = record
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.flush()
+            completed += 1
+            print(
+                json.dumps(
+                    {
+                        "event": "progress",
+                        "completed": completed,
+                        "expected": expected,
+                        "combined_index": base.get("combined_index"),
+                        "variant_order": base["variant_order"],
+                        "sample_index": base["sample_index"],
+                        "status": record["status"],
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+    rows = [records[key] for key in sorted(records)]
     hydrate_posthoc_generation_metadata(rows, args.timeout)
     with temp_records_path.open("w") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     os.replace(temp_records_path, records_path)
+    if budget_error is not None:
+        print(json.dumps({"event": "budget_stop", "records_written": len(rows), "error": str(budget_error)}, sort_keys=True), flush=True)
+        return BUDGET_EXIT_CODE
 
     counts: dict[str, int] = {}
     for row in rows:

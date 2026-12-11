@@ -16,7 +16,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
-STAGES = ["inventory", "eval", "filter", "genes", "pca", "clusters", "aggregate", "pool"]
+STAGES = ["inventory", "prefilter", "gate", "eval", "filter", "genes", "pca", "clusters", "aggregate", "pool"]
+
+# The pool scripts send these parameters with provider.require_parameters, so
+# OpenRouter rejects an endpoint that does not list one of them.  Pi council
+# members and jurors send the same ones.
+REQUIRED_PARAMETERS = ("max_tokens", "tools", "tool_choice")
 
 
 def utc_now() -> str:
@@ -123,7 +128,7 @@ def run_command(
         assert process.stdout is not None
         tail: list[str] = []
         for line in process.stdout:
-            print(line, end="")
+            print(line, end="", flush=True)
             if stdout_handle is not None:
                 stdout_handle.write(line)
             tail.append(line.rstrip())
@@ -198,34 +203,192 @@ def run_inventory(args: argparse.Namespace, run_dir: Path, commands_path: Path) 
     return out_dir
 
 
-def run_eval(args: argparse.Namespace, run_dir: Path, inventory_dir: Path, commands_path: Path) -> Path:
-    out_dir = run_dir / "eval"
-    summary = out_dir / "summary.json"
-    if stage_done(summary, args.resume):
-        event("stage_skipped", stage="eval", reason="resume", output=display_path(out_dir))
-        return out_dir
+def prefilter_failures(args: argparse.Namespace, variant: dict[str, Any]) -> list[str]:
+    failures: list[str] = []
+    supported = set(variant.get("supported_parameters") or [])
+    missing = [name for name in REQUIRED_PARAMETERS if name not in supported]
+    if missing:
+        failures.append("missing_parameters:" + ",".join(missing))
+    context_length = variant.get("context_length")
+    if not isinstance(context_length, int) or context_length < args.min_context_tokens:
+        failures.append(f"context_length:{context_length}")
+    max_completion = variant.get("max_completion_tokens")
+    if max_completion is not None and (not isinstance(max_completion, int) or max_completion < args.min_completion_tokens):
+        failures.append(f"max_completion_tokens:{max_completion}")
+    if "text" not in (variant.get("input_modalities") or []) or "text" not in (variant.get("output_modalities") or []):
+        failures.append("modalities")
+    return failures
 
+
+def prefilter_variants(args: argparse.Namespace, run_dir: Path, inventory_dir: Path) -> Path:
+    out_dir = run_dir / "prefilter"
+    summary_path = out_dir / "summary.json"
+    if stage_done(summary_path, args.resume):
+        event("stage_skipped", stage="prefilter", reason="resume", output=display_path(out_dir))
+        return out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    variant_path = inventory_dir / "endpoint_variants.jsonl"
+    variants = load_jsonl(variant_path)
+    kept: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    for position, variant in enumerate(variants, start=1):
+        failures = prefilter_failures(args, variant)
+        if failures:
+            removed.append(
+                {
+                    "inventory_index": position,
+                    "openrouter_model_id": variant.get("openrouter_model_id"),
+                    "provider_name": variant.get("provider_name"),
+                    "endpoint_tag": variant.get("endpoint_tag"),
+                    "quantization": variant.get("quantization"),
+                    "reasons": failures,
+                }
+            )
+        else:
+            kept.append(variant)
+    write_jsonl(out_dir / "endpoint_variants.jsonl", kept)
+    write_jsonl(out_dir / "removed_variants.jsonl", removed)
+    if not kept:
+        raise RuntimeError(f"metadata filter kept zero variants; see {display_path(out_dir / 'removed_variants.jsonl')}")
+    write_json(
+        summary_path,
+        {
+            "created_at": utc_now(),
+            "source_variant_file": display_path(variant_path),
+            "criteria": {
+                "required_parameters": list(REQUIRED_PARAMETERS),
+                "min_context_tokens": args.min_context_tokens,
+                "min_completion_tokens": args.min_completion_tokens,
+                "modalities": "text input and text output",
+            },
+            "total_variants": len(variants),
+            "kept_count": len(kept),
+            "removed_count": len(removed),
+        },
+    )
+    event("prefilter_finished", kept_count=len(kept), removed_count=len(removed), output=display_path(out_dir))
+    return out_dir
+
+
+def split_questions(args: argparse.Namespace, run_dir: Path) -> tuple[Path, Path]:
+    out_dir = run_dir / "questions"
+    gate_path = out_dir / "gate.jsonl"
+    core_path = out_dir / "core.jsonl"
+    items = load_jsonl(resolve_path(args.questions))
+    gate = [item for item in items if item.get("mode") == "tool_record"]
+    core = [item for item in items if item.get("mode") != "tool_record"]
+    if not gate:
+        raise RuntimeError(f"{args.questions} has no tool_record items for the tool gate")
+    if not core:
+        raise RuntimeError(f"{args.questions} has no items besides the tool_record items")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_jsonl(gate_path, gate)
+    write_jsonl(core_path, core)
+    return gate_path, core_path
+
+
+def run_batch(
+    args: argparse.Namespace,
+    stage: str,
+    variants_path: Path,
+    questions_path: Path,
+    out_dir: Path,
+    tool_mode: str,
+    commands_path: Path,
+) -> Path:
+    if stage_done(out_dir / "summary.json", args.resume):
+        event("stage_skipped", stage=stage, reason="resume", output=display_path(out_dir))
+        return out_dir
     cmd = [
         "uv",
         "run",
         "--script",
         "tools/run_variant_batch.py",
         "--variants",
-        display_path(inventory_dir / "endpoint_variants.jsonl"),
+        display_path(variants_path),
         "--out",
         display_path(out_dir),
         "--questions",
-        args.questions,
+        display_path(questions_path),
         "--trials",
         str(args.eval_trials),
         "--timeout",
         str(args.timeout),
+        "--tool-mode",
+        tool_mode,
+        "--jobs",
+        str(args.jobs),
         "--no-progress-timeout",
         str(args.eval_no_progress_timeout),
     ]
     if args.eval_variant_timeout is not None:
         cmd.extend(["--variant-timeout", str(args.eval_variant_timeout)])
-    run_command(cmd, cwd=ROOT, commands_path=commands_path, stage="eval", dry_run=args.dry_run)
+    run_command(cmd, cwd=ROOT, commands_path=commands_path, stage=stage, dry_run=args.dry_run)
+    return out_dir
+
+
+def gate_failure(row: dict[str, Any], expected_rows: int) -> str | None:
+    if int_field(row, "run_exit_code") != 0 or row.get("variant_status") != "scored":
+        return f"variant_status:{row.get('variant_status')}"
+    if int_field(row, "n") != expected_rows or int_field(row, "completed_count") != expected_rows:
+        return f"completed:{row.get('completed_count')}/{expected_rows}"
+    if int_field(row, "provider_error_count") != 0:
+        return f"provider_error_count:{row.get('provider_error_count')}"
+    if int_field(row, "tool_call_failure_count") != 0:
+        return f"tool_call_failure_count:{row.get('tool_call_failure_count')}"
+    return None
+
+
+def select_gated(args: argparse.Namespace, run_dir: Path, variants_dir: Path, gate_dir: Path, gate_questions: Path) -> Path:
+    out_dir = run_dir / "gated"
+    summary_path = out_dir / "summary.json"
+    if stage_done(summary_path, args.resume):
+        event("stage_skipped", stage="gate", reason="resume", output=display_path(out_dir))
+        return out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    variants = load_jsonl(variants_dir / "endpoint_variants.jsonl")
+    summaries = load_eval_summary(gate_dir / "variant_summary.csv")
+    summary_by_index = {row_index(row, position): row for position, row in enumerate(summaries, start=1)}
+    expected_rows = line_count(gate_questions) * args.eval_trials
+    passed: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    for position, variant in enumerate(variants, start=1):
+        row = summary_by_index.get(position)
+        if row is None:
+            raise RuntimeError(f"missing gate summary for variant index {position}")
+        failure = gate_failure(row, expected_rows)
+        if failure:
+            removed.append(
+                {
+                    "gate_index": position,
+                    "openrouter_model_id": variant.get("openrouter_model_id"),
+                    "provider_name": variant.get("provider_name"),
+                    "endpoint_tag": variant.get("endpoint_tag"),
+                    "quantization": variant.get("quantization"),
+                    "reason": failure,
+                    "variant_run_dir": row.get("variant_run_dir"),
+                }
+            )
+        else:
+            passed.append(variant)
+    write_jsonl(out_dir / "endpoint_variants.jsonl", passed)
+    write_jsonl(out_dir / "removed_variants.jsonl", removed)
+    if not passed:
+        raise RuntimeError(f"tool gate passed zero variants; see {display_path(out_dir / 'removed_variants.jsonl')}")
+    write_json(
+        summary_path,
+        {
+            "created_at": utc_now(),
+            "source_variant_file": display_path(variants_dir / "endpoint_variants.jsonl"),
+            "source_gate_summary_file": display_path(gate_dir / "variant_summary.csv"),
+            "criteria": "scored, every item completed, no provider error, structured list_evidence and read_evidence calls on every item",
+            "expected_rows_per_variant": expected_rows,
+            "total_variants": len(variants),
+            "passed_count": len(passed),
+            "removed_count": len(removed),
+        },
+    )
+    event("gate_finished", passed_count=len(passed), removed_count=len(removed), output=display_path(out_dir))
     return out_dir
 
 
@@ -260,7 +423,7 @@ def copy_spec_for_index(specs_dir: Path, out_specs_dir: Path, index: int) -> Non
     shutil.copy2(matches[0], out_specs_dir / matches[0].name)
 
 
-def filter_variants(args: argparse.Namespace, run_dir: Path, inventory_dir: Path, eval_dir: Path) -> Path:
+def filter_variants(args: argparse.Namespace, run_dir: Path, variants_dir: Path, eval_dir: Path) -> Path:
     out_dir = run_dir / "filtered"
     summary_path = out_dir / "summary.json"
     variants_out = out_dir / "endpoint_variants.jsonl"
@@ -271,7 +434,7 @@ def filter_variants(args: argparse.Namespace, run_dir: Path, inventory_dir: Path
         event("stage_skipped", stage="filter", reason="dry_run")
         return out_dir
 
-    variant_path = inventory_dir / "endpoint_variants.jsonl"
+    variant_path = variants_dir / "endpoint_variants.jsonl"
     eval_summary_path = eval_dir / "variant_summary.csv"
     specs_dir = eval_dir / "specs"
     out_specs_dir = out_dir / "specs"
@@ -457,16 +620,12 @@ def run_genes(args: argparse.Namespace, run_dir: Path, filtered_dir: Path, comma
             str(args.timeout),
             "--embedding-model",
             args.embedding_model,
-            "--temperature",
-            str(args.temperature),
-            "--top-p",
-            str(args.top_p),
-            "--max-tokens",
-            str(args.max_tokens),
             "--completion-attempts",
             str(args.completion_attempts),
             "--retry-sleep",
             str(args.retry_sleep),
+            "--jobs",
+            str(args.jobs),
         ]
         if args.resume and records_path.exists():
             cmd.append("--resume")
@@ -631,6 +790,10 @@ def run_pool(args: argparse.Namespace, run_dir: Path, aggregate_dir: Path, comma
     ]
     if args.no_dedupe_equivalent_endpoints:
         cmd.append("--no-dedupe-equivalent-endpoints")
+    if args.pool_without_replacement:
+        cmd.append("--without-replacement")
+    if args.pool_max_output_price is not None:
+        cmd.extend(["--max-output-price", str(args.pool_max_output_price)])
     run_command(cmd, cwd=ROOT, commands_path=commands_path, stage="pool", dry_run=args.dry_run, stdout_path=out_dir / "sample.log")
     return out_dir
 
@@ -646,6 +809,9 @@ def collect_summary(run_dir: Path, pca_dimensions: int | None = None) -> dict[st
     }
     paths = {
         "inventory": run_dir / "inventory" / "summary.json",
+        "prefilter": run_dir / "prefilter" / "summary.json",
+        "gate": run_dir / "gate" / "summary.json",
+        "gated": run_dir / "gated" / "summary.json",
         "eval": run_dir / "eval" / "summary.json",
         "filtered": run_dir / "filtered" / "summary.json",
         "clusters": run_dir / "clusters" / "summary.json",
@@ -713,6 +879,12 @@ def build_manifest(args: argparse.Namespace, run_id: str, run_dir: Path) -> dict
             "timeout": args.timeout,
             "eval_no_progress_timeout": args.eval_no_progress_timeout,
             "eval_variant_timeout": args.eval_variant_timeout,
+            "jobs": args.jobs,
+            "required_parameters": list(REQUIRED_PARAMETERS),
+            "min_context_tokens": args.min_context_tokens,
+            "min_completion_tokens": args.min_completion_tokens,
+            "pool_without_replacement": args.pool_without_replacement,
+            "pool_max_output_price": args.pool_max_output_price,
         },
     }
 
@@ -737,9 +909,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--persona", default="../common/etc/personas/generic.md")
     parser.add_argument("--samples-per-gene", type=int, default=1)
     parser.add_argument("--embedding-model", default="text-embedding-3-small")
-    parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top-p", type=float, default=1.0)
-    parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--completion-attempts", type=int, default=3)
     parser.add_argument("--retry-sleep", type=float, default=2.0)
     parser.add_argument("--strict-gene-completions", action="store_true")
@@ -750,9 +919,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--pool-size", type=int, default=20)
     parser.add_argument("--pool-seed", type=int, default=0)
     parser.add_argument("--no-dedupe-equivalent-endpoints", action="store_true")
-    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--pool-without-replacement", action="store_true")
+    parser.add_argument("--pool-max-output-price", type=float, help="Pool stage: drop endpoints whose output price exceeds this many dollars per million tokens.")
+    parser.add_argument("--timeout", type=int, default=900, help="Seconds per model request.  The runtime allows 900 seconds per council turn.")
     parser.add_argument("--eval-no-progress-timeout", type=int)
     parser.add_argument("--eval-variant-timeout", type=int)
+    parser.add_argument("--jobs", type=int, default=8, help="Variants or gene completions to run at the same time.")
+    parser.add_argument("--min-context-tokens", type=int, default=128000, help="Metadata filter: minimum endpoint context length. Pi assumes 128000.")
+    parser.add_argument("--min-completion-tokens", type=int, default=16384, help="Metadata filter: minimum endpoint completion limit. Pi council members and jurors request 16384.")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--stop-after", choices=STAGES)
@@ -784,6 +958,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise SystemExit("--pool-size must be positive")
     if args.timeout < 1:
         raise SystemExit("--timeout must be positive")
+    if args.jobs < 1:
+        raise SystemExit("--jobs must be positive")
     if args.eval_no_progress_timeout is None:
         args.eval_no_progress_timeout = max(args.timeout * 2, 180)
     if args.eval_no_progress_timeout < 1:
@@ -813,12 +989,40 @@ def main(argv: list[str]) -> int:
             write_json(summary_path, collect_summary(run_dir))
             return 0
 
-        eval_dir = run_eval(args, run_dir, inventory_dir, commands_path)
+        prefilter_dir = prefilter_variants(args, run_dir, inventory_dir)
+        if should_stop(args, "prefilter"):
+            write_json(summary_path, collect_summary(run_dir))
+            return 0
+
+        gate_questions, core_questions = split_questions(args, run_dir)
+        gate_dir = run_batch(
+            args,
+            "gate",
+            prefilter_dir / "endpoint_variants.jsonl",
+            gate_questions,
+            run_dir / "gate",
+            "function",
+            commands_path,
+        )
+        gated_dir = select_gated(args, run_dir, prefilter_dir, gate_dir, gate_questions)
+        if should_stop(args, "gate"):
+            write_json(summary_path, collect_summary(run_dir))
+            return 0
+
+        eval_dir = run_batch(
+            args,
+            "eval",
+            gated_dir / "endpoint_variants.jsonl",
+            core_questions,
+            run_dir / "eval",
+            "context",
+            commands_path,
+        )
         if should_stop(args, "eval"):
             write_json(summary_path, collect_summary(run_dir))
             return 0
 
-        filtered_dir = filter_variants(args, run_dir, inventory_dir, eval_dir)
+        filtered_dir = filter_variants(args, run_dir, gated_dir, eval_dir)
         if should_stop(args, "filter"):
             write_json(summary_path, collect_summary(run_dir))
             return 0

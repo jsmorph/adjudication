@@ -202,8 +202,25 @@ def extract_endpoint_payload(body: Any) -> tuple[dict[str, Any], list[dict[str, 
     raise OpenRouterError("endpoint response did not contain endpoints")
 
 
+def sampling_frame(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one catalog ID per endpoint list.
+
+    Suffixed IDs such as `:batch` and `:tee`, and `~...-latest` aliases, can
+    share another ID's `links.details` endpoint URL.  Sampling them as separate
+    roots would fetch and evaluate the same endpoints more than once.
+    """
+    frame: dict[str, dict[str, Any]] = {}
+    for model in sorted(models, key=lambda item: str(item.get("id", ""))):
+        try:
+            key = endpoint_path_for_model(model)
+        except ValueError:
+            key = "id:" + str(model.get("id"))
+        frame.setdefault(key, model)
+    return list(frame.values())
+
+
 def select_models(models: list[dict[str, Any]], sample_models: int | None, sample_seed: int) -> list[dict[str, Any]]:
-    ordered = sorted(models, key=lambda item: str(item.get("id", "")))
+    ordered = sorted(sampling_frame(models), key=lambda item: str(item.get("id", "")))
     if sample_models is None:
         return ordered
     if sample_models < 1:
@@ -433,6 +450,7 @@ def main(argv: list[str]) -> int:
         "started_at_utc": snapshot_timestamp,
         "completed_at_utc": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
         "catalog_model_count": len(models),
+        "sampling_frame_count": len(sampling_frame(models)),
         "selected_model_count": len(selected),
         "sample_models": args.sample_models,
         "sample_seed": args.sample_seed if args.sample_models is not None else None,

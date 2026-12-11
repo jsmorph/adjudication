@@ -5,6 +5,7 @@
 # ///
 import argparse
 import datetime as dt
+import email.utils
 import json
 import os
 import re
@@ -22,13 +23,33 @@ from tool_server import build_record_context, list_evidence, read_evidence, stat
 
 PROMPT = (ROOT / "prompts" / "juror-single.md").read_text()
 
+# OpenRouter returns 429 when a provider limits the request and 402 with
+# reason in_flight_budget_exhausted when the account's in-flight spending
+# budget is full; both can succeed later.  Any other 402 is an account
+# problem that no retry fixes.  https://openrouter.ai/docs/api-reference/limits
+# Requests carry what Pi council members and jurors send: no temperature and
+# no response_format, and the same output limit.  JSON mode stopped
+# structured tool calls on several endpoints, and some providers reject it.
+# Answers are still parsed and scored as JSON.
+MAX_OUTPUT_TOKENS = 16384
+
+RETRY_ATTEMPTS = 6
+RETRY_BASE_SECONDS = 5.0
+RETRY_MAX_BACKOFF_SECONDS = 120.0
+BUDGET_EXIT_CODE = 75
+
 
 class OpenRouterHTTPError(RuntimeError):
-    def __init__(self, status_code: int, detail: str, body_json=None):
+    def __init__(self, status_code: int, detail: str, body_json=None, retry_after: float | None = None):
         super().__init__(f"OpenRouter HTTP {status_code}: {detail}")
         self.status_code = status_code
         self.detail = detail
         self.body_json = body_json
+        self.retry_after = retry_after
+
+
+class OpenRouterBudgetError(OpenRouterHTTPError):
+    """A 402 response: the account cannot pay for the request."""
 
 TOOL_DEFS = [
     {
@@ -352,22 +373,70 @@ def openrouter_request(payload: dict, timeout: int, extra_headers: dict | None =
     }
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=data,
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=data,
+            headers=headers,
+            method="POST",
+        )
         try:
-            body_json = json.loads(detail)
-        except json.JSONDecodeError:
-            body_json = None
-        raise OpenRouterHTTPError(e.code, detail, body_json) from e
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            err = http_error(e)
+        retryable = err.status_code == 429 or (err.status_code == 402 and error_reason(err.body_json) == "in_flight_budget_exhausted")
+        if not retryable or attempt == RETRY_ATTEMPTS:
+            raise err
+        delay = err.retry_after
+        if delay is None:
+            delay = min(RETRY_BASE_SECONDS * 2 ** (attempt - 1), RETRY_MAX_BACKOFF_SECONDS)
+        print(json.dumps({"event": "openrouter_retry", "status": err.status_code, "attempt": attempt, "delay_seconds": delay}, sort_keys=True), flush=True)
+        time.sleep(delay)
+    raise RuntimeError("OpenRouter retry loop exited without a result")
+
+
+def http_error(e: urllib.error.HTTPError) -> OpenRouterHTTPError:
+    detail = e.read().decode(errors="replace")
+    try:
+        body_json = json.loads(detail)
+    except json.JSONDecodeError:
+        body_json = None
+    retry_after = retry_after_seconds(e.headers.get("Retry-After"), body_json)
+    cls = OpenRouterBudgetError if e.code == 402 else OpenRouterHTTPError
+    return cls(e.code, detail, body_json, retry_after)
+
+
+def error_reason(body_json) -> str:
+    if not isinstance(body_json, dict):
+        return ""
+    error = body_json.get("error")
+    if not isinstance(error, dict) or not isinstance(error.get("metadata"), dict):
+        return ""
+    return str(error["metadata"].get("reason") or "")
+
+
+def retry_after_seconds(header: str | None, body_json) -> float | None:
+    if header and header.strip():
+        value = header.strip()
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            pass
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=dt.timezone.utc)
+        return max(0.0, (when - dt.datetime.now(dt.timezone.utc)).total_seconds())
+    if isinstance(body_json, dict) and isinstance(body_json.get("error"), dict):
+        metadata = body_json["error"].get("metadata")
+        if isinstance(metadata, dict):
+            value = metadata.get("retry_after_seconds")
+            if isinstance(value, (int, float)) and value >= 0:
+                return float(value)
+    return None
 
 
 def openrouter_generation_metadata(generation_id: str, timeout: int) -> tuple[dict | None, str]:
@@ -428,16 +497,16 @@ def attach_openrouter_error_meta(meta: dict, exc: Exception) -> None:
         meta["raw_openrouter_error_text"] = exc.detail
 
 
-def openrouter_payload(spec: dict, messages: list[dict], default_max_tokens: int, extra: dict | None = None) -> dict:
+def openrouter_payload(spec: dict, messages: list[dict], extra: dict | None = None) -> dict:
     request = spec.get("request") or {}
     payload = {
         "model": spec["openrouter_model_id"],
         "messages": messages,
-        "temperature": request.get("temperature", 0),
-        "max_tokens": int(request.get("max_tokens", default_max_tokens)),
+        "max_tokens": int(request.get("max_tokens", MAX_OUTPUT_TOKENS)),
     }
-    if "top_p" in request:
-        payload["top_p"] = request["top_p"]
+    for key in ("temperature", "top_p"):
+        if key in request:
+            payload[key] = request[key]
     if spec.get("provider"):
         payload["provider"] = spec["provider"]
     if extra:
@@ -474,7 +543,7 @@ def call_openrouter(spec: dict, prompt: str, timeout: int) -> tuple[str, dict, l
         {"role": "system", "content": "Return only strict JSON matching the requested schema. No markdown."},
         {"role": "user", "content": prompt},
     ]
-    payload = openrouter_payload(spec, messages, 1000, {"response_format": {"type": "json_object"}})
+    payload = openrouter_payload(spec, messages)
     started = time.time()
     body = openrouter_request(payload, timeout, spec.get("headers"))
     content, meta, _ = response_meta(body, started)
@@ -501,10 +570,9 @@ def call_openrouter_tools(spec: dict, item: dict, prompt: str, timeout: int, max
     meta: dict = {"tool_rounds": 0, "tool_call_count": 0, "tool_error_count": 0}
     started = time.time()
     for _ in range(max_rounds):
-        payload = openrouter_payload(spec, messages, 1200, {
+        payload = openrouter_payload(spec, messages, {
             "tools": TOOL_DEFS,
             "tool_choice": "auto",
-            "response_format": {"type": "json_object"},
         })
         body = openrouter_request(payload, timeout, spec.get("headers"))
         content, call_meta, message = response_meta(body, started)
@@ -513,16 +581,20 @@ def call_openrouter_tools(spec: dict, item: dict, prompt: str, timeout: int, max
         if not tool_calls:
             meta["tool_rounds"] = meta.get("tool_rounds", 0)
             return content or "", meta, trace
-        messages.append(message)
-        meta["tool_rounds"] = int(meta.get("tool_rounds", 0)) + 1
-        meta["tool_call_count"] = int(meta.get("tool_call_count", 0)) + len(tool_calls)
+        calls = []
         for tc in tool_calls:
             fn = tc.get("function", {})
-            name = fn.get("name", "")
             try:
                 args = json.loads(fn.get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
+            calls.append((tc.get("id"), fn.get("name", ""), args))
+        messages.append(assistant_replay(message, calls))
+        meta["tool_rounds"] = int(meta.get("tool_rounds", 0)) + 1
+        # The batch runner's no-progress timeout watches this log.
+        print(json.dumps({"event": "tool_round", "item_id": item["id"], "round": meta["tool_rounds"]}, sort_keys=True), flush=True)
+        meta["tool_call_count"] = int(meta.get("tool_call_count", 0)) + len(tool_calls)
+        for call_id, name, args in calls:
             try:
                 result = execute_tool(item["record_dir"], name, args)
                 result_for_trace = result
@@ -531,21 +603,52 @@ def call_openrouter_tools(spec: dict, item: dict, prompt: str, timeout: int, max
                 result_for_trace = result
                 meta["tool_error_count"] = int(meta.get("tool_error_count", 0)) + 1
             trace.append({"tool": name, "args": args, "result": result_for_trace})
-            messages.append({"role": "tool", "tool_call_id": tc.get("id"), "name": name, "content": json.dumps(result, ensure_ascii=False)})
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)})
     raise RuntimeError("tool loop exceeded max rounds before final answer")
+
+
+def assistant_replay(message: dict, calls: list[tuple]) -> dict:
+    """Build the assistant message sent back with tool results.
+
+    This follows Pi 1.8.0 (pi-ai dist/api/openai-completions.js): the text,
+    the tool calls with re-encoded arguments, and reasoning_details or else
+    the reasoning text.  Other response fields, such as refusal, are left out
+    because some providers reject them.
+    """
+    content = message.get("content")
+    replay = {
+        "role": "assistant",
+        "content": content if isinstance(content, str) and content.strip() else None,
+        "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+            for call_id, name, args in calls
+        ],
+    }
+    if message.get("reasoning_details"):
+        replay["reasoning_details"] = message["reasoning_details"]
+    elif message.get("reasoning"):
+        replay["reasoning"] = message["reasoning"]
+    return replay
 
 
 def parse_maybe_json(text: str):
     try:
         return json.loads(text)
     except Exception:
-        m = re.search(r"\{.*\}", text, re.S)
-        if m:
-            try:
-                return json.loads(m.group(0))
-            except Exception:
-                return None
-        return None
+        pass
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S | re.I)
+    if fence:
+        try:
+            return json.loads(fence.group(1))
+        except Exception:
+            pass
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:
+            return None
+    return None
 
 
 def hydrate_posthoc_generation_metadata(results: list[dict], timeout: int, attempts: int = 5, delay_seconds: float = 3.0) -> None:
@@ -616,8 +719,21 @@ def main() -> int:
         out = ROOT / out
     out.mkdir(parents=True, exist_ok=True)
     raw_path = out / "raw_results.jsonl"
+    # Rows without an error from an earlier run into the same --out are reused,
+    # so a stopped run continues with the items it had not finished.  Use a new
+    # --out after changing prompts or request parameters.
+    prior: dict[tuple[str, int, str], dict] = {}
     if raw_path.exists():
+        for line in raw_path.read_text().splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # A line cut off when the earlier run was killed; its item runs again.
+            if not (row.get("metadata") or {}).get("error"):
+                prior[(row["model"], int(row["trial_index"]), row["item_id"])] = row
         raw_path.unlink()
+    if prior:
+        print(json.dumps({"event": "reusing_rows", "count": len(prior)}, sort_keys=True), flush=True)
     run_id = out.name
     created_at = dt.datetime.now(dt.timezone.utc).isoformat()
     results = []
@@ -634,6 +750,12 @@ def main() -> int:
         model = spec["label"]
         for trial_index in range(1, args.trials + 1):
             for item in items:
+                reused = prior.get((model, trial_index, item["id"]))
+                if reused is not None:
+                    results.append(reused)
+                    with raw_path.open("a") as f:
+                        f.write(json.dumps(reused, ensure_ascii=False, sort_keys=True) + "\n")
+                    continue
                 prompt, trace = item_prompt(item, args.tool_mode)
                 meta = {"created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "prompt_chars": len(prompt), "trial_index": trial_index, "error": "", "error_type": ""}
                 attach_request_spec_meta(meta, spec, args.timeout)
@@ -652,6 +774,9 @@ def main() -> int:
                             if api_trace:
                                 trace = api_trace
                         meta.update({"runner": "openrouter", "tool_mode": args.tool_mode, **api_meta})
+                    except OpenRouterBudgetError as e:
+                        print(json.dumps({"event": "budget_stop", "item_id": item["id"], "error": str(e)}, sort_keys=True), flush=True)
+                        return BUDGET_EXIT_CODE
                     except Exception as e:
                         raw = ""
                         meta.update({

@@ -42,7 +42,9 @@ Input: OpenRouter model IDs.  Output: `pool.jsonl`, a JSONL file of endpoint/per
 | --- | --- | --- | --- |
 | Select root models | Explicit OpenRouter model IDs, or `--root-count` plus `--root-seed` | `tools/run_end_to_end.py` or a recorded selection command | Selected OpenRouter model IDs |
 | Inventory provider endpoints | Selected OpenRouter model IDs | `tools/model_inventory.py` | Provider endpoint rows and raw OpenRouter catalog files |
-| Evaluate provider endpoints | Provider endpoint rows and a question file | `tools/run_variant_batch.py`, which calls `tools/run_eval.py` and `tools/score_eval.py` | Response files, score files, exact request specs, and per-endpoint summary rows |
+| Filter endpoint metadata | Provider endpoint rows | `tools/run_end_to_end.py` prefilter stage | Endpoints that list the eval's request parameters and tools, have at least a 128000-token context, allow at least 16384 completion tokens, and accept and return text |
+| Check function tool calls | Metadata-filtered endpoint rows and the `tool_record` questions | `tools/run_variant_batch.py --tool-mode function`, run as the `tools/run_end_to_end.py` gate stage | Endpoints that made structured `list_evidence` and `read_evidence` calls on every tool question with no error |
+| Evaluate provider endpoints | Gate-passing endpoint rows and the other questions | `tools/run_variant_batch.py`, which calls `tools/run_eval.py` and `tools/score_eval.py` | Response files, score files, exact request specs, and per-endpoint summary rows |
 | Filter endpoints | Provider endpoint rows and evaluation summaries | `tools/run_end_to_end.py` filter stage, or the filter script in [Sampling Runbook](docs/sampling-runbook.md) | Accepted endpoint rows, rejected endpoint records, copied request specs, and filter summary |
 | Collect behavior responses | Accepted endpoint rows, sampled genes, persona file, sample count | `tools/run_first_gene_inference_embeddings.py` | Gene completions, OpenRouter metadata, embeddings, and per-gene summary |
 | Reduce embeddings | Gene completion records with embeddings | `tools/run_embedding_pca.py` | PCA coordinates and PCA summary |
@@ -50,7 +52,7 @@ Input: OpenRouter model IDs.  Output: `pool.jsonl`, a JSONL file of endpoint/per
 | Aggregate cluster labels | Cluster assignments, cluster fit, and accepted endpoint rows | `tools/aggregate_variant_persona_clusters.py` | Endpoint/persona cluster records |
 | Sample pool | Endpoint/persona cluster records | `tools/sample-tuple-pool.py` | `pool.jsonl` and sampling diagnostics |
 
-`tools/run_end_to_end.py` executes those stages in one command.  It writes `manifest.json`, `commands.jsonl`, stage directories, and `summary.json` under one output directory.  Use the individual scripts when a stage needs inspection, a failed stage needs to be repeated, or the accepted endpoint snapshot under `variants/` needs to be rebuilt with explicit filter records.
+`tools/run_end_to_end.py` executes those stages in one command.  It writes `manifest.json`, `commands.jsonl`, stage directories, and `summary.json` under one output directory.  It splits `--questions` into the `tool_record` questions for the gate and the other questions for the main eval, so the main eval runs only on endpoints that make function tool calls.  The `tool_record` questions do not count toward the deliberation score, so the split leaves the filter score unchanged.  `--jobs` (default 8) sets how many endpoints the gate and main eval run at once and how many gene completions run at once.  Use the individual scripts when a stage needs inspection, a failed stage needs to be repeated, or the accepted endpoint snapshot under `variants/` needs to be rebuilt with explicit filter records.
 
 ```bash
 uv run --script tools/run_end_to_end.py \
@@ -230,9 +232,7 @@ Provider-endpoint evaluations use exact routing constraints.  For known quantiza
   "messages": [
     {"role": "user", "content": "<prompt>"}
   ],
-  "temperature": 0,
-  "top_p": 1,
-  "max_tokens": 1024,
+  "max_tokens": 16384,
   "provider": {
     "only": ["<endpoint_tag>"],
     "allow_fallbacks": false,
@@ -242,6 +242,8 @@ Provider-endpoint evaluations use exact routing constraints.  For known quantiza
 }
 ```
 
+The pool scripts send the requests that Pi council members and jurors send: no `temperature`, no `top_p`, no `response_format`, and `max_tokens` of 16384 (`MAX_OUTPUT_TOKENS` in `tools/run_eval.py`).  Every endpoint therefore runs at its provider's default temperature.  With `require_parameters`, a parameter the pool scripts sent would exclude every endpoint that does not list it: `temperature` excluded the current OpenAI and Anthropic reasoning models, and JSON mode stopped structured tool calls on several endpoints.  Answers are still parsed and scored as JSON, including JSON inside a Markdown code fence.
+
 For `quantization: "unknown"`, pin by endpoint tag or provider tag and omit `provider.quantizations`:
 
 ```json
@@ -250,8 +252,6 @@ For `quantization: "unknown"`, pin by endpoint tag or provider tag and omit `pro
   "messages": [
     {"role": "user", "content": "Answer with exactly: OK"}
   ],
-  "temperature": 0,
-  "top_p": 1,
   "max_tokens": 32,
   "provider": {
     "only": ["alibaba"],
@@ -269,7 +269,7 @@ X-OpenRouter-Experimental-Metadata: enabled
 
 After each OpenRouter call, verify the routed endpoint from response metadata and `/api/v1/generation?id=<generation_id>`.  Record provider, endpoint, usage, cost, latency, native token counts, and upstream IDs when OpenRouter returns them.  The request measures the routed OpenRouter endpoint product, but exact weights, serving engine, GPU type, KV-cache precision, hidden provider prompts, and provider changes after the inventory snapshot require provider attestations or controlled deployments.
 
-Use `tools/run_variant_batch.py` to evaluate an endpoint inventory one variant at a time.  The batch runner writes one exact spec file per variant, calls `tools/run_eval.py`, scores each completed run with `tools/score_eval.py`, and writes per-variant summary rows.  It resumes variants already present in `progress.jsonl`.
+Use `tools/run_variant_batch.py` to evaluate an endpoint inventory.  The batch runner writes one exact spec file per variant, calls `tools/run_eval.py`, scores each completed run with `tools/score_eval.py`, and writes per-variant summary rows.  It resumes variants already present in `progress.jsonl`.  `--jobs N` evaluates N variants at the same time, and `--tool-mode` passes through to `tools/run_eval.py`.
 
 ```bash
 uv run --script tools/run_variant_batch.py \
@@ -292,7 +292,9 @@ The batch output includes these files:
 | `variant_summary.csv` | Tabular per-variant summary. |
 | `summary.json` | Batch status and aggregate counts. |
 
-The batch runner accepts `--no-progress-timeout` and `--variant-timeout`.  `--timeout` remains the per-request timeout passed to `tools/run_eval.py`; `--no-progress-timeout` terminates a child process that stops writing output or result rows.  A timed-out variant remains in `progress.jsonl` and `variant_summary.csv`, and downstream filtering excludes it before gene inference.
+The batch runner accepts `--no-progress-timeout` and `--variant-timeout`.  `--timeout` remains the per-request timeout passed to `tools/run_eval.py`; `--no-progress-timeout` terminates a child process that stops writing output or result rows.  In function mode, `tools/run_eval.py` writes a log line after each tool round, so a multi-round question counts as progress.  A timed-out variant remains in `progress.jsonl` and `variant_summary.csv`, and downstream filtering excludes it before gene inference.  The batch writes `summary.json` only after every variant has a progress row, so `tools/run_end_to_end.py --resume` reruns a stopped batch.
+
+`tools/run_eval.py` retries an OpenRouter 429 response and a 402 response with `metadata.reason` `in_flight_budget_exhausted`, up to six attempts, waiting for `Retry-After` when OpenRouter sends it and otherwise 5, 10, 20, 40, and 80 seconds ([OpenRouter limits](https://openrouter.ai/docs/api-reference/limits)).  Any other 402 means the account cannot pay for the request.  `tools/run_eval.py` and `tools/run_first_gene_inference_embeddings.py` then exit with status 75, and the batch runner starts no further variants and exits with status 75.  The interrupted variant has no progress row, so a resumed batch runs it again, and a resumed gene run reuses the records it wrote.
 
 To stop a long batch run, create the `STOP` file named in the runner's JSON status output.  The runner terminates the active child process and exits without starting another variant.  Use `--resume` after inspecting `progress.jsonl` if the remaining variants should continue.
 
@@ -328,7 +330,7 @@ Behavior clustering compares accepted endpoints on behavior-eliciting prompts af
 | `variant-persona-clusters.jsonl` | One endpoint/persona record with cluster labels ordered by `gene_index` |
 | `pool.jsonl` | Sampled endpoint/persona records selected from cluster-label tuples |
 
-PCA is computed separately for each gene because each gene has its own response distribution.  Per-gene clustering assigns each sampled completion to a K-means cluster within that gene.  Aggregation converts sample-level labels into one cluster record per endpoint/persona row, ordered by ascending `gene_index`.
+PCA is computed separately for each gene because each gene has its own response distribution.  Per-gene clustering assigns each sampled completion to a K-means cluster within that gene.  Aggregation converts sample-level labels into one cluster record per endpoint/persona row, ordered by ascending `gene_index`.  It writes each record's `persona.path` relative to `common/etc/`, for example `personas/generic.md`, because the runtimes resolve a pool record's persona against that directory.  Aggregation fails when the persona file is outside `common/etc/`.
 
 Run one sampled gene through the filtered variants and embed the responses:
 
@@ -395,6 +397,8 @@ The pool remains executable because each emitted row names one concrete provider
 After deduplication, the sampler chooses one unique cluster tuple uniformly at random, then chooses one representative row uniformly from rows with that tuple.  Sampling uses replacement by default, so repeated rows can appear in `pool.jsonl`; the diagnostics file records the selected tuple, source row, model ID, provider, endpoint tag, quantization, equivalence class, and cumulative counts.  The diagnostic counts describe the deduplicated sampling frame unless `--no-dedupe-equivalent-endpoints` was used.
 
 Pass `--without-replacement` when each row from the sampling frame may appear at most once.  With deduplication enabled, the maximum `--pool-size` is the number of equivalence classes.  The command fails before writing output when the requested size exceeds that frame.
+
+Pass `--max-output-price D` to drop every endpoint whose output price exceeds D dollars per million tokens, or whose price is unknown, before deduplication.  The filter runs first so that a cheaper provider of the same model configuration can still represent its equivalence group.  The sampler prints each removed endpoint.  `tools/run_end_to_end.py` passes this limit as `--pool-max-output-price`.  The current pools use a limit of 50, which removes pro, fast, and ultrafast OpenAI tiers and claude-opus-4.1, because a Pi council member used 50,000 to 100,000 input tokens in one AAR case, and those endpoints cost several dollars per member at that use.
 
 ## Score Model
 

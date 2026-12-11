@@ -280,6 +280,21 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def within_price_limit(rows: list[dict[str, Any]], max_output_price: float) -> list[dict[str, Any]]:
+    """Keep rows whose known output price is at most max_output_price dollars per million tokens."""
+    kept = []
+    for row in rows:
+        price = price_field(row, "pricing_completion")
+        per_million = None if price is None else round(price * 1_000_000, 6)
+        if per_million is not None and per_million <= max_output_price:
+            kept.append(row)
+        else:
+            print(f"price limit: removed {field(row, 'openrouter_model_id')} at {field(row, 'endpoint_tag')}: output price {per_million} per million tokens")
+    if not kept:
+        raise RuntimeError(f"no rows at or below the output price limit {max_output_price}")
+    return kept
+
+
 def validate_rows(rows: list[dict[str, Any]]) -> int:
     cluster_count: int | None = None
     for index, row in enumerate(rows, start=1):
@@ -350,12 +365,19 @@ def main() -> int:
     )
     parser.add_argument("--pool-size", type=int, default=20, help="Number of rows to emit. Default: %(default)s")
     parser.add_argument("--seed", type=int, help="Optional deterministic random seed")
+    parser.add_argument(
+        "--max-output-price",
+        type=float,
+        help="Drop endpoints whose output price exceeds this many dollars per million tokens, or is unknown, before grouping equivalent endpoints",
+    )
     args = parser.parse_args()
 
     if args.pool_size <= 0:
         raise RuntimeError("--pool-size must be positive")
 
     rows = load_jsonl(args.input)
+    if args.max_output_price is not None:
+        rows = within_price_limit(rows, args.max_output_price)
     cluster_count = validate_rows(rows)
     representatives, equivalence_records = annotate_equivalence(rows)
     sample_rows = rows if args.no_dedupe_equivalent_endpoints else representatives

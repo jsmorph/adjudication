@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+# The runtimes resolve a pool record's persona path against this directory
+# (common/persona/persona.go), so pool records name personas relative to it.
+PERSONA_ROOT = (ROOT.parent / "common" / "etc").resolve()
 
 
 def utc_now() -> str:
@@ -29,6 +32,13 @@ def display_path(path: Path) -> str:
     if path.is_relative_to(ROOT):
         return str(path.relative_to(ROOT))
     return str(path)
+
+
+def runtime_persona_path(persona_path: str) -> str:
+    path = resolve_path(persona_path).resolve()
+    if not path.is_relative_to(PERSONA_ROOT):
+        raise RuntimeError(f"persona {persona_path} is outside {PERSONA_ROOT}, where the runtimes read personas")
+    return path.relative_to(PERSONA_ROOT).as_posix()
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -171,7 +181,7 @@ def main() -> int:
             "quantization": variant.get("quantization", exemplar.get("quantization")),
             "persona": {
                 "id": persona_id,
-                "path": exemplar.get("persona_path"),
+                "path": runtime_persona_path(exemplar["persona_path"]),
             },
             "clusters": clusters,
             "cluster_details": cluster_details,
