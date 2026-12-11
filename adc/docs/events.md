@@ -32,7 +32,7 @@ A lawyer should use work notes for plans, evidence-search logs, analysis, dead e
 
 ## Local-Agent Logs
 
-`adc run` writes local process logs under `logs/`.  The MCP adapter writes `mcp.stderr`.  Each OpenClaw lawyer and Pi juror gets stdout and stderr logs named for the role or juror.  Pi logs pass through a conservative repeated-content filter that can drop repeated accumulated message-update prefixes while preserving tail content.
+`adc run` writes local process logs under `logs/`.  The MCP adapter writes `mcp.stderr`.  Each lawyer and Pi juror gets stdout and stderr logs named for the agent and the role or juror.  Pi logs pass through a conservative repeated-content filter that can drop repeated accumulated message-update prefixes while preserving tail content.
 
 These logs are outside the formal case record.  They are useful for diagnosing agent startup, MCP configuration, model failures, excessive output, and cases where a local agent exits before completing an opportunity.  If a local juror exceeds its configured output byte cap, `adc run` reports that failure to the case process through the Role API.
 

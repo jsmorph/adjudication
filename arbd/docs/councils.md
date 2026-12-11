@@ -9,7 +9,7 @@ The Go runtime draws council members from a pool file, assigns seat ids, and sen
 | Command configuration | [`runtime/cmd/aard/case.go`](../runtime/cmd/aard/case.go) | Parses `--council-size`, `--council-pool`, and `--council-backend`, then builds proceeding options. |
 | Policy validation | [`runtime/proceeding/policy.go`](../runtime/proceeding/policy.go) | Requires a positive council size and a non-empty judgment standard. |
 | Pool loading | [`common/persona/persona.go`](../../common/persona/persona.go) | Reads pool records, resolves persona files, and loads persona text. |
-| Sampling | [`runtime/proceeding/council_preflight.go`](../runtime/proceeding/council_preflight.go) | Draws records without replacement and assigns `C1`, `C2`, and later seat ids. |
+| Sampling | [`runtime/proceeding/council_preflight.go`](../runtime/proceeding/council_preflight.go) | Draws records without replacement, checks model availability, and assigns `C1`, `C2`, and later seat ids. |
 | Engine initialization | [`engine/Main.lean`](../engine/Main.lean) | Checks the council, stores seated members, and opens the case. |
 | Recording | [`runtime/proceeding/run.go`](../runtime/proceeding/run.go) and [`runtime/proceeding/render.go`](../runtime/proceeding/render.go) | Writes initialization events and final run artifacts. |
 
@@ -21,7 +21,7 @@ Each usable line becomes one sampleable record.  A JSON record supplies provider
 
 ## Sampling
 
-The sampler shuffles the usable pool records with `crypto/rand` and draws without replacement.  The first selected record becomes `C1`, the second becomes `C2`, and the sequence continues until the runtime has drawn `policy.council_size` records.  Each selected seat carries public metadata, private persona text, and, for JSON records, the full request specification that the Pi council agent must use.
+The sampler shuffles the usable pool records with `crypto/rand` and draws without replacement.  The first selected record becomes `C1`, the second becomes `C2`, and the sequence continues until the runtime has drawn `policy.council_size` records.  Before seating a candidate, the sampler sends its request specification a short availability request.  A candidate that fails is replaced by the next record in the draw, and `run.go` records each replacement as a `council_member_replaced` event.  The check runs for both the direct and `councilapi` backends.  Each selected seat carries public metadata, private persona text, and, for JSON records, the full request specification that the Pi council agent must use.
 
 `council-backend=direct` checks selected council models before seating them.  `council-backend=councilapi` does not call a model during case startup, because external council clients will connect later through the Council API or through MCP.  Both paths still validate the pool size before the engine sees the case.
 

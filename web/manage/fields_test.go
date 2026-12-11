@@ -11,21 +11,21 @@ func values(m map[string]string) func(string) string {
 
 func TestBuildPayloadClerk(t *testing.T) {
 	payload, problems := BuildPayload("clerk", values(map[string]string{
-		"example":       "ex01",
-		"council_size":  "7",
-		"case_files":    "a.txt\n\n b.txt \n",
-		"auto_lawyers":  "both",
-		"openclaw_auth": "codex",
+		"example":      "ex01",
+		"council_size": "7",
+		"case_files":   "a.txt\n\n b.txt \n",
+		"auto_lawyers": "both",
+		"lawyer_auth":  "codex",
 	}))
 	if len(problems) != 0 {
 		t.Fatalf("problems: %v", problems)
 	}
 	want := map[string]any{
-		"example":       "ex01",
-		"council_size":  7,
-		"case_files":    []string{"a.txt", "b.txt"},
-		"auto_lawyers":  "both",
-		"openclaw_auth": "codex",
+		"example":      "ex01",
+		"council_size": 7,
+		"case_files":   []string{"a.txt", "b.txt"},
+		"auto_lawyers": "both",
+		"lawyer_auth":  "codex",
 	}
 	if !reflect.DeepEqual(payload, want) {
 		t.Fatalf("payload %v, want %v", payload, want)
@@ -65,7 +65,7 @@ func TestBuildPayloadIntProblem(t *testing.T) {
 func TestBuildPayloadDirectOmitsClerkFields(t *testing.T) {
 	payload, _ := BuildPayload("direct", values(map[string]string{
 		"complaint_path": "c.md",
-		"openclaw_auth":  "codex",
+		"lawyer_auth":    "codex",
 		"council_size":   "5",
 	}))
 	want := map[string]any{"complaint_path": "c.md"}

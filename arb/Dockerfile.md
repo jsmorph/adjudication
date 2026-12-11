@@ -4,7 +4,7 @@
 
 The deployment paths, AMI id, PCR values, and recorded successful runs below describe the June and July 2026 setup.  This review checked the local source on 2026-11-12.  The live host, AMI registration, S3 objects, and provider endpoints require separate checks.
 
-The `pi-rootfs` build stage installs Pi and the pinned `pi-mcp-adapter@2.11.0` under `/opt/pi-extensions/pi-mcp-adapter`, the same package and prefix as the shared [Pi image](../common/pi-container/README.md).  A build of this image from `main` on 2026-12-08 placed the adapter at the runtime default `/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter` in the embedded root filesystem.  No AAR run has yet used the embedded Pi image built from this source revision.
+The `pi-rootfs` build stage installs Pi and the pinned `pi-mcp-adapter@7.0.1` under `/opt/pi-extensions/pi-mcp-adapter`, the same package and prefix as the shared [Pi image](../common/pi-container/README.md).  The stage also copies `common/pi-container/extensions/openai-web-search.ts` from the cloned repository to `/opt/pi-extensions/openai-web-search.ts`, because attested Pi lawyers use the default `openai` search.  It leaves out Brave's MCP server, since attested runs reject `lawyer_search`.  The clone contains the extension only after it is committed to the branch named by `ADJUDICATION_REF`.  A build of this image from `main` on 2026-12-08, which pinned adapter 2.11.0, placed the adapter at the runtime default `/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter` in the embedded root filesystem.  No build of this image has yet used adapter 7.0.1, and no AAR run has yet used the embedded Pi image built from this source revision.
 
 The Dockerfile clones `ADJUDICATION_REPO` at `ADJUDICATION_REF`, whose default is `arbattest`.  A build of another published branch needs an explicit `--build-arg ADJUDICATION_REF=BRANCH`.
 
@@ -53,7 +53,7 @@ The manifest binds the input mode, selected example or case-packet hashes, input
 
 The exec AMI runs Docker on the host.  `run-aar.sh` downloads `s3://agentcourt-data/arbattest/images/arb-glue-poc.tar`, computes its SHA-384 hash, loads `arb-glue:poc`, records the Docker image ID, and starts the exec workload container.  The container receives `/var/run/docker.sock`, `/dev/tpm0`, `/dev/tpmrm0` when present, `INPUT_PREFIX`, `OUTPUT_PREFIX`, `RUN_ID`, `AAR_INPUT_MODE`, `AAR_EXAMPLE`, optional case-packet fields, and image identity fields.
 
-The exec workload container starts the parent `aar` process through `/usr/local/bin/aar-entrypoint`.  That parent process starts OpenClaw lawyer containers and Pi council containers through the host Docker daemon.  The parent container uses host networking, and the entrypoint AAR command passes `--openclaw-network host` so OpenClaw uses `127.0.0.1` for the AAR MCP server.
+The exec workload container starts the parent `aar` process through `/usr/local/bin/aar-entrypoint`.  That parent process starts lawyer containers and Pi council containers through the host Docker daemon.  The parent container uses host networking, and the entrypoint AAR command passes `--openclaw-network host` so OpenClaw uses `127.0.0.1` for the AAR MCP server.
 
 The parent and child containers share paths through the host Docker daemon, so AAR output must live under a path that the host Docker daemon can mount into child containers.  The exec path uses `ARB_EXEC_WORK_ROOT=/var/lib/arbattest-aar`, mounted into the exec workload container at the same absolute path.  The local direct-run command below follows the same rule by mounting the output root at the identical path inside the parent container.
 
@@ -95,7 +95,7 @@ ok
 
 ## Run An Example Locally Without Attestation
 
-The local direct run exercises the AAR image, OpenClaw lawyers, and Pi council containers without the exec AMI.  It needs a readable Codex auth file at `tmp/auth.json`, a key file at `tmp/keys.sh`, and the host Docker socket.  It writes a timestamped output directory under `aar-out` and a sibling log file.
+The local direct run exercises the AAR image, local lawyers, and Pi council containers without the exec AMI.  It needs a readable Codex auth file at `tmp/auth.json`, a key file at `tmp/keys.sh`, and the host Docker socket.  It writes a timestamped output directory under `aar-out` and a sibling log file.
 
 ```bash
 set -eu
@@ -116,8 +116,8 @@ docker run --rm --network host \
   arbattest-aar:local \
   run \
   --out-dir "$out" \
-  --openclaw-auth codex \
-  --openclaw-codex-auth /run/secrets/codex-auth.json \
+  --lawyer-auth codex \
+  --codex-auth /run/secrets/codex-auth.json \
   --openclaw-network host \
   --docker docker \
   --podman docker \
@@ -138,7 +138,7 @@ Check that the cleanup code removed runtime credential files from a new output d
 
 ```bash
 find "$out" \
-  \( -name .mcp.json -o -path '*/.pi/agent/auth.json' \) \
+  \( -name mcp-adapter.json -o -path '*/.pi/agent/auth.json' \) \
   -print
 ```
 

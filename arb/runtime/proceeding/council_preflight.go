@@ -135,8 +135,8 @@ func checkCouncilSeatAvailable(ctx context.Context, limits RuntimeLimits, client
 		client,
 		seat,
 		[]map[string]any{
-			{"role": "system", "content": "You are being checked for availability as an Agent Arbitration council member. Reply with the exact word ready."},
-			{"role": "user", "content": "Availability check. Reply ready."},
+			{"role": "system", "content": "You are being checked for availability as an Agent Arbitration council member. Call the ready tool."},
+			{"role": "user", "content": "Availability check."},
 		},
 		&maxOutputTokens,
 	)
@@ -160,7 +160,22 @@ func createCouncilAvailabilityResponse(
 	if maxOutputTokens != nil {
 		spec = spec.WithFallbackMaxOutputTokens(*maxOutputTokens)
 	}
-	return client.CreateResponseWithRequestSpec(ctx, spec, inputItems, nil, "")
+	return client.CreateResponseWithRequestSpec(ctx, spec, inputItems, councilAvailabilityTools(), "")
+}
+
+// councilAvailabilityTools offers one tool so that OpenRouter rejects a
+// provider that cannot accept tools, which Pi council members require.
+func councilAvailabilityTools() []map[string]any {
+	return []map[string]any{{
+		"type":        "function",
+		"name":        "ready",
+		"description": "Report that you are available.",
+		"parameters": map[string]any{
+			"type":                 "object",
+			"properties":           map[string]any{},
+			"additionalProperties": false,
+		},
+	}}
 }
 
 func councilPreflightTimeout(limits RuntimeLimits) time.Duration {

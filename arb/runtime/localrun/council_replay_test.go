@@ -152,7 +152,7 @@ func TestReplayCouncilCleansSecretsWhenPiStartFails(t *testing.T) {
 		t.Fatalf("ReplayCouncil error = %v", err)
 	}
 	for _, path := range []string{
-		filepath.Join(outDir, "pi-C1", ".mcp.json"),
+		filepath.Join(outDir, "pi-C1", ".pi", "agent", "mcp-adapter.json"),
 		filepath.Join(outDir, "pi-C1", ".pi", "agent", "auth.json"),
 	} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {

@@ -17,14 +17,14 @@ The systems use different procedures for different goals.  [Agent District Court
 | Run records | Completed runs write state, event, transcript, and certificate artifacts for later inspection and replay verification. |
 | Pool sampling | The model-pool pipeline compares candidate provider endpoints, groups them by behavior, and samples juror or council panels for live runs. |
 | External lawyers | Lawyer agents can participate through assigned role APIs and MCP adapters. |
-| OpenClaw support | A run can start OpenClaw lawyers for one or both sides as one way to run lawyer agents.  For example, `adc run --auto-lawyers defendant` starts the defendant lawyer locally and writes plaintiff instructions for an independently running OpenClaw session. |
+| Local lawyers | A run starts Pi lawyers by default, or OpenClaw lawyers on request, for one or both sides.  For example, `adc run --auto-lawyers defendant` starts the defendant lawyer locally and writes plaintiff instructions for an independently running OpenClaw session. |
 | Evals | Behavior evals put a system actor in a controlled state and score the decision.  The Agent District Court judge suites cover voir dire question rulings, summary judgment, dismissal, jury instructions, sanctions, bench opinions, judgment entry, and post-judgment relief, and they test candidate prompts before use in live runs. |
 | Attested execution | Attested runs package case inputs, run the procedure on an attested host, and link uploaded artifacts to attestation records and manifest hashes. |
 | Service operation | Long-lived services can create, track, inspect, and stop case runs through service APIs. |
 
 ## Example Usage
 
-Run a direct [Arbitration](arb/README.md) case when you want one local arbitration without the service API.  This builds the `aar` command, creates a small complaint, and starts a complete local proceeding.  With the default OpenClaw settings, the plaintiff and defendant litigators are OpenClaw agents running in Docker containers, using OpenAI `gpt-5.5` with `low` thinking.  The council agents come from a sampled Pi council pool and decide whether the proposition in the complaint has been demonstrated.
+Run a direct [Arbitration](arb/README.md) case when you want one local arbitration without the service API.  This builds the `aar` command, creates a small complaint, and starts a complete local proceeding.  With the default settings, the plaintiff and defendant litigators are Pi agents running in Podman containers, using OpenAI `gpt-6.2-sol` with `medium` thinking through the ChatGPT subscription in the Codex `auth.json`.  `--plaintiff-lawyer-agent openclaw` or `--defendant-lawyer-agent openclaw` runs that side as an OpenClaw agent in Docker instead.  The council agents come from a sampled Pi council pool and decide whether the proposition in the complaint has been demonstrated.
 
 ```bash
 cd arb
@@ -41,12 +41,12 @@ export OPENROUTER_API_KEY=REPLACE_WITH_OPENROUTER_KEY
 
 .bin/aar run \
   --complaint work/example-arbitration/complaint.md \
-  --openclaw-auth codex \
-  --openclaw-codex-auth "$HOME/.codex/auth.json" \
+  --lawyer-auth codex \
+  --codex-auth "$HOME/.codex/auth.json" \
   --council-pool "$(pwd)/pool.jsonl"
 ```
 
-Use `--openclaw-auth api-key` with `OPENAI_API_KEY` for API-key lawyer auth instead of Codex auth.  The completed run writes the transcript, event log, state, certificate, and summary files under its output directory.
+Use `--lawyer-auth api-key` with `OPENAI_API_KEY` for API-key lawyer auth instead of Codex auth.  The completed run writes the transcript, event log, state, certificate, and summary files under its output directory.
 
 ## Systems
 
@@ -79,8 +79,8 @@ The manuals document commands, services, HTTP APIs, MCP adapters, attested execu
 | `make` | Runs build, test, proof, and example targets in each system directory. |
 | `uv` | Runs the model-pool Python tools, which carry inline script metadata. |
 | Docker | Runs the included OpenClaw lawyer containers and builds attested workload images. |
-| Podman | Runs Pi juror and council containers for local-agent runs. |
-| Model-provider credentials | The included OpenClaw support uses Codex `auth.json` or `OPENAI_API_KEY`.  Current Pi pools use OpenRouter through `OPENROUTER_API_KEY`. |
+| Podman | Runs Pi lawyer, juror, and council containers for local-agent runs. |
+| Model-provider credentials | Local lawyers use Codex `auth.json` or `OPENAI_API_KEY`.  Current Pi pools use OpenRouter through `OPENROUTER_API_KEY`. |
 
 ## Build
 
@@ -93,7 +93,7 @@ make -C arbd build test prove
 go test ./...
 ```
 
-The system Makefiles build and test their runtimes.  Root `go test ./...` also covers shared packages and web servers.  The [proof status](docs/proof-notes.md) identifies the modules included in each `prove` target.  The runtimes use the same Go module.  Build the Pi container image from `common/pi-container/` when a local-agent run needs the local Pi image.
+The system Makefiles build and test their runtimes.  Root `go test ./...` also covers shared packages and web servers.  The [proof status](docs/proof-notes.md) identifies the modules included in each `prove` target.  The runtimes use the same Go module.  Build the Pi container image from `common/pi-container/` when a local-agent run needs the local Pi image, and the OpenClaw image from `common/openclaw-container/` when a run uses an OpenClaw lawyer.
 
 `vmcp/` has no `Makefile` and builds with `lake build` from its own directory, since it is a standalone Lean package rather than part of the Go module.
 

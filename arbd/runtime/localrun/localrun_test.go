@@ -3,17 +3,21 @@ package localrun
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"adjudication/arbd/runtime/proceeding"
+	"adjudication/common/codexauth"
+	"adjudication/common/lawyersearch"
 	"adjudication/common/modelrequest"
 )
 
@@ -72,6 +76,21 @@ func TestPiCouncilInstructionsUseProxyToolNames(t *testing.T) {
 	}
 }
 
+func TestCouncilInstructionsStateOutputLimit(t *testing.T) {
+	got, err := renderInstructions(filepath.Join("..", "..", "agent-instructions", "pi-council.md.tmpl"), instructionData{
+		CaseID:          "case-1",
+		MemberID:        "C1",
+		MCPServer:       "aard",
+		MaxOutputTokens: piCouncilMaxOutputTokens,
+	})
+	if err != nil {
+		t.Fatalf("render instructions: %v", err)
+	}
+	if !strings.Contains(got, "at most 16384 output tokens") {
+		t.Fatalf("council instructions do not state the output limit:\n%s", got)
+	}
+}
+
 func TestRemoteLawyerSkillIncludesConnectionAndWorkLoop(t *testing.T) {
 	path := filepath.Join("..", "..", "agent-instructions", "openclaw-remote-lawyer-skill.md.tmpl")
 	mcpJSON := `{"url":"http://aard.example:8001/mcp?case_id=case-1&role_id=plaintiff","transport":"streamable-http","headers":{"Authorization":"Bearer token-1"}}`
@@ -96,7 +115,7 @@ func TestWritePiConfigFromRosterEntry(t *testing.T) {
 	maxTokens := int64(1234)
 	allowFallbacks := false
 	home := t.TempDir()
-	model, err := writePiConfig(home, councilRosterEntry{
+	model, _, err := writePiConfig(home, councilRosterEntry{
 		MemberID: "C1",
 		RequestSpec: &modelrequest.Spec{
 			Endpoint: "openrouter",
@@ -108,7 +127,7 @@ func TestWritePiConfigFromRosterEntry(t *testing.T) {
 			},
 			Request: modelrequest.RequestParameters{MaxOutputTokens: &maxTokens},
 		},
-	}, "aard-case-C1", "http://127.0.0.1:19780/mcp?case_id=case-1&member_id=C1", "token-1")
+	})
 	if err != nil {
 		t.Fatalf("write Pi config: %v", err)
 	}
@@ -119,6 +138,7 @@ func TestWritePiConfigFromRosterEntry(t *testing.T) {
 	if settings["defaultProvider"] != "openrouter" || settings["defaultModel"] != "anthropic/claude-sonnet-4" {
 		t.Fatalf("settings = %#v", settings)
 	}
+	assertBuiltinMCPDisabled(t, settings)
 	models := readJSONMap(t, filepath.Join(home, ".pi", "agent", "models.json"))
 	providers := models["providers"].(map[string]any)
 	openrouter := providers["openrouter"].(map[string]any)
@@ -136,27 +156,91 @@ func TestWritePiConfigFromRosterEntry(t *testing.T) {
 	if len(quantizations) != 1 || quantizations[0] != "bf16" {
 		t.Fatalf("routing quantizations = %#v", routing["quantizations"])
 	}
-	mcpConfig := readJSONMap(t, filepath.Join(home, ".mcp.json"))
-	servers := mcpConfig["mcpServers"].(map[string]any)
-	server := servers["aard-case-C1"].(map[string]any)
-	if server["url"] != "http://127.0.0.1:19780/mcp?case_id=case-1&member_id=C1" {
-		t.Fatalf("mcp server = %#v", server)
+}
+
+func TestWritePiMCPConfigWritesAdapterConfig(t *testing.T) {
+	for _, directTools := range []bool{false, true} {
+		dir := t.TempDir()
+		state := &runState{token: "token-1"}
+		if err := state.writePiMCPConfig(dir, "aard", "http://127.0.0.1:19780/mcp?case_id=case-1&member_id=C1", directTools, false); err != nil {
+			t.Fatalf("write Pi MCP config: %v", err)
+		}
+		path := filepath.Join(dir, "mcp-adapter.json")
+		if len(state.secretFiles) != 1 || state.secretFiles[0] != path {
+			t.Fatalf("secret files = %#v", state.secretFiles)
+		}
+		config := readJSONMap(t, path)
+		settings := config["settings"].(map[string]any)
+		guard, _ := settings["outputGuard"].(map[string]any)
+		if settings["allowInstall"] != false || settings["namespaceProxyTools"] != false || guard["maxBytes"] != float64(piMCPOutputMaxBytes) {
+			t.Fatalf("settings = %#v", settings)
+		}
+		server := config["mcpServers"].(map[string]any)["aard"].(map[string]any)
+		if server["url"] != "http://127.0.0.1:19780/mcp?case_id=case-1&member_id=C1" {
+			t.Fatalf("server = %#v", server)
+		}
+		if server["headers"].(map[string]any)["Authorization"] != "Bearer token-1" {
+			t.Fatalf("headers = %#v", server["headers"])
+		}
+		if server["lifecycle"] != "keep-alive" || server["requestTimeoutMs"] != nil || server["directTools"] != directTools {
+			t.Fatalf("server = %#v", server)
+		}
+		if _, ok := config["mcpServers"].(map[string]any)[lawyersearch.BraveServer]; ok {
+			t.Fatalf("config has Brave server without Brave search: %#v", config["mcpServers"])
+		}
 	}
-	headers := server["headers"].(map[string]any)
-	if headers["Authorization"] != "Bearer token-1" {
-		t.Fatalf("headers = %#v", headers)
+}
+
+func TestWritePiMCPConfigAddsBraveServer(t *testing.T) {
+	dir := t.TempDir()
+	state := &runState{token: "token-1"}
+	if err := state.writePiMCPConfig(dir, "aard", "http://127.0.0.1:19780/mcp?case_id=case-1&role_id=plaintiff", true, true); err != nil {
+		t.Fatalf("write Pi MCP config: %v", err)
+	}
+	servers := readJSONMap(t, filepath.Join(dir, "mcp-adapter.json"))["mcpServers"].(map[string]any)
+	if _, ok := servers["aard"]; !ok {
+		t.Fatalf("servers = %#v", servers)
+	}
+	brave := servers[lawyersearch.BraveServer].(map[string]any)
+	if brave["command"] != "node" || brave["toolPrefix"] != "none" || brave["directTools"] != true {
+		t.Fatalf("Brave server = %#v", brave)
+	}
+	if _, ok := brave["env"].(map[string]any)[lawyersearch.APIKeyEnv]; ok {
+		t.Fatalf("Brave server config holds the API key: %#v", brave["env"])
+	}
+}
+
+func TestPiRunArgs(t *testing.T) {
+	opts := applyDefaults(Options{PiImage: "agentcourt-pi-sandbox"})
+	for _, name := range []string{"", "aard-case-1-plaintiff"} {
+		args := piRunArgs(opts, name, "/srv/out/pi-C1", []string{"OPENROUTER_API_KEY"}, []string{"--provider", "openrouter", "--model", "model-1"}, "instructions")
+		got := "\x00" + strings.Join(args, "\x00") + "\x00"
+		for _, want := range []string{
+			"\x00run\x00--rm\x00",
+			"\x00--network\x00host\x00",
+			"\x00-e\x00OPENROUTER_API_KEY\x00",
+			"\x00-v\x00/srv/out/pi-C1:/home/user\x00",
+			"\x00agentcourt-pi-sandbox\x00--provider\x00openrouter\x00--model\x00model-1\x00-e\x00/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter\x00--mode\x00json\x00-p\x00instructions\x00",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("Pi args missing %q in %#v", want, args)
+			}
+		}
+		if hasName := strings.Contains(got, "\x00--name\x00"+name+"\x00"); hasName != (name != "") {
+			t.Fatalf("Pi args name %q: %#v", name, args)
+		}
 	}
 }
 
 func TestWritePiConfigAddsDefaultMaxTokens(t *testing.T) {
 	home := t.TempDir()
-	_, err := writePiConfig(home, councilRosterEntry{
+	_, maxOutputTokens, err := writePiConfig(home, councilRosterEntry{
 		MemberID: "C1",
 		RequestSpec: &modelrequest.Spec{
 			Endpoint: "openrouter",
 			Model:    "anthropic/claude-opus-4.6-fast",
 		},
-	}, "aard-case-C1", "http://127.0.0.1:19780/mcp?case_id=case-1&member_id=C1", "token-1")
+	})
 	if err != nil {
 		t.Fatalf("write Pi config: %v", err)
 	}
@@ -165,17 +249,20 @@ func TestWritePiConfigAddsDefaultMaxTokens(t *testing.T) {
 	openrouter := providers["openrouter"].(map[string]any)
 	modelList := openrouter["models"].([]any)
 	modelEntry := modelList[0].(map[string]any)
-	want := float64(proceeding.DefaultRuntimeLimits().CouncilMaxOutputTokens)
+	if maxOutputTokens != piCouncilMaxOutputTokens {
+		t.Fatalf("writePiConfig limit = %d, want %d", maxOutputTokens, piCouncilMaxOutputTokens)
+	}
+	want := float64(piCouncilMaxOutputTokens)
 	if modelEntry["maxTokens"] != want {
 		t.Fatalf("model entry maxTokens = %#v, want %#v", modelEntry["maxTokens"], want)
 	}
 }
 
 func TestWritePiConfigRejectsMissingRequestSpec(t *testing.T) {
-	_, err := writePiConfig(t.TempDir(), councilRosterEntry{
+	_, _, err := writePiConfig(t.TempDir(), councilRosterEntry{
 		MemberID: "C1",
 		Model:    "openrouter://anthropic/claude-sonnet-4",
-	}, "server", "http://example/mcp", "token")
+	})
 	if err == nil || !strings.Contains(err.Error(), "request_spec") {
 		t.Fatalf("error = %v", err)
 	}
@@ -183,65 +270,293 @@ func TestWritePiConfigRejectsMissingRequestSpec(t *testing.T) {
 
 func TestWritePiConfigRejectsUnsupportedRequestFields(t *testing.T) {
 	temperature := 0.2
-	_, err := writePiConfig(t.TempDir(), councilRosterEntry{
+	_, _, err := writePiConfig(t.TempDir(), councilRosterEntry{
 		MemberID: "C1",
 		RequestSpec: &modelrequest.Spec{
 			Endpoint: "openrouter",
 			Model:    "model",
 			Request:  modelrequest.RequestParameters{Temperature: &temperature},
 		},
-	}, "server", "http://example/mcp", "token")
+	})
 	if err == nil || !strings.Contains(err.Error(), "temperature") {
 		t.Fatalf("error = %v", err)
 	}
 }
 
-func TestResolveOpenClawAuthAutoPrefersCodexAuth(t *testing.T) {
+var testNow = time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+
+func TestResolveLawyerAuthAutoPrefersCodexAuth(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "api-key")
-	path := writeCodexAuth(t, t.TempDir())
-	auth, err := resolveOpenClawAuth(Options{
-		OpenClawAuth:          "auto",
-		OpenClawCodexAuthPath: path,
-	})
+	path := writeCodexAuth(t, t.TempDir(), testNow.Add(10*24*time.Hour))
+	auth, err := resolveLawyerAuth(applyDefaults(Options{CodexAuthPath: path}), testNow)
 	if err != nil {
-		t.Fatalf("resolve OpenClaw auth: %v", err)
+		t.Fatalf("resolve lawyer auth: %v", err)
 	}
-	if auth.Mode != "codex" || auth.CodexAuthPath != path {
+	if auth.Mode != "codex" || auth.CodexAuthPath != path || auth.Codex.AccountID != "account-1" {
 		t.Fatalf("auth = %#v", auth)
 	}
 }
 
-func TestResolveOpenClawAuthAutoFallsBackToAPIKey(t *testing.T) {
+func TestResolveLawyerAuthAutoFallsBackToAPIKey(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "api-key")
-	auth, err := resolveOpenClawAuth(Options{
-		OpenClawAuth:          "auto",
-		OpenClawCodexAuthPath: filepath.Join(t.TempDir(), "missing-auth.json"),
-	})
+	auth, err := resolveLawyerAuth(applyDefaults(Options{
+		CodexAuthPath: filepath.Join(t.TempDir(), "missing-auth.json"),
+	}), testNow)
 	if err != nil {
-		t.Fatalf("resolve OpenClaw auth: %v", err)
+		t.Fatalf("resolve lawyer auth: %v", err)
 	}
 	if auth.Mode != "api-key" {
 		t.Fatalf("auth = %#v", auth)
 	}
 }
 
-func TestResolveOpenClawAuthRequiresSelectedCredential(t *testing.T) {
+func TestResolveLawyerAuthRequiresSelectedCredential(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
-	_, err := resolveOpenClawAuth(Options{
-		OpenClawAuth:          "auto",
-		OpenClawCodexAuthPath: filepath.Join(t.TempDir(), "missing-auth.json"),
-	})
-	if err == nil || !strings.Contains(err.Error(), "OpenClaw auth requires") {
-		t.Fatalf("error = %v", err)
+	missing := filepath.Join(t.TempDir(), "missing-auth.json")
+	_, err := resolveLawyerAuth(applyDefaults(Options{CodexAuthPath: missing}), testNow)
+	if err == nil || !strings.Contains(err.Error(), "lawyer auth requires") {
+		t.Fatalf("auto error = %v", err)
 	}
-	_, err = resolveOpenClawAuth(Options{OpenClawAuth: "api-key"})
+	_, err = resolveLawyerAuth(applyDefaults(Options{LawyerAuth: "codex", CodexAuthPath: missing}), testNow)
+	if err == nil || !strings.Contains(err.Error(), "read Codex auth file") {
+		t.Fatalf("codex error = %v", err)
+	}
+	_, err = resolveLawyerAuth(applyDefaults(Options{LawyerAuth: "api-key"}), testNow)
 	if err == nil || !strings.Contains(err.Error(), "OPENAI_API_KEY") {
 		t.Fatalf("api-key error = %v", err)
+	}
+	_, err = resolveLawyerAuth(applyDefaults(Options{LawyerAuth: "token"}), testNow)
+	if err == nil || !strings.Contains(err.Error(), "invalid lawyer auth mode") {
+		t.Fatalf("invalid mode error = %v", err)
+	}
+}
+
+func TestResolveLawyerAuthChecksTokenLifetimeForLocalPiLawyer(t *testing.T) {
+	path := writeCodexAuth(t, t.TempDir(), testNow.Add(2*time.Hour))
+	_, err := resolveLawyerAuth(applyDefaults(Options{LawyerAuth: "codex", CodexAuthPath: path}), testNow)
+	if err == nil || !strings.Contains(err.Error(), "renew it with codex login") {
+		t.Fatalf("Pi lawyer error = %v", err)
+	}
+	for _, opts := range []Options{
+		{PlaintiffLawyerAgent: LawyerAgentOpenClaw, DefendantLawyerAgent: LawyerAgentOpenClaw},
+		{AutoLawyers: "plaintiff", PlaintiffLawyerAgent: LawyerAgentOpenClaw},
+	} {
+		opts.LawyerAuth = "codex"
+		opts.CodexAuthPath = path
+		if _, err := resolveLawyerAuth(applyDefaults(opts), testNow); err != nil {
+			t.Fatalf("resolve lawyer auth for %+v: %v", opts, err)
+		}
+	}
+}
+
+func TestApplyDefaultsLawyerAgents(t *testing.T) {
+	opts := applyDefaults(Options{DefendantLawyerAgent: " OpenClaw "})
+	if opts.PlaintiffLawyerAgent != LawyerAgentPi || opts.DefendantLawyerAgent != LawyerAgentOpenClaw {
+		t.Fatalf("agents = %q %q", opts.PlaintiffLawyerAgent, opts.DefendantLawyerAgent)
+	}
+	if opts.LawyerModel != DefaultLawyerModel || opts.LawyerThinking != DefaultLawyerThinking || opts.LawyerAuth != DefaultLawyerAuth {
+		t.Fatalf("model %q thinking %q auth %q", opts.LawyerModel, opts.LawyerThinking, opts.LawyerAuth)
+	}
+	if opts.LawyerSearch != lawyersearch.OpenAI || opts.OpenClawImage != "agentcourt-openclaw" {
+		t.Fatalf("search %q OpenClaw image %q", opts.LawyerSearch, opts.OpenClawImage)
+	}
+	if got := applyDefaults(Options{LawyerSearch: " Both "}).LawyerSearch; got != lawyersearch.Both {
+		t.Fatalf("search = %q", got)
+	}
+}
+
+func TestStartPiLawyerWithCodexAuth(t *testing.T) {
+	state := newPiLawyerTestState(t, lawyerAuthConfig{
+		Mode:  "codex",
+		Codex: codexauth.Credential{AccessToken: "access-1", AccountID: "account-1", Expires: testNow.Add(240 * time.Hour)},
+	})
+	if err := state.startPiLawyer(context.Background(), "plaintiff", "19780"); err != nil {
+		t.Fatalf("start Pi lawyer: %v", err)
+	}
+	<-state.processes[0].finished
+	settingsDir := filepath.Join(state.opts.OutputDir, "pi-lawyer-plaintiff", ".pi", "agent")
+	authPath := filepath.Join(settingsDir, "auth.json")
+	info, err := os.Stat(authPath)
+	if err != nil {
+		t.Fatalf("stat Pi auth: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("Pi auth mode = %o", info.Mode().Perm())
+	}
+	entry := readJSONMap(t, authPath)["openai-codex"].(map[string]any)
+	if entry["access"] != "access-1" || entry["refresh"] != "" || entry["accountId"] != "account-1" {
+		t.Fatalf("Pi auth entry = %#v", entry)
+	}
+	settings := readJSONMap(t, filepath.Join(settingsDir, "settings.json"))
+	if settings["defaultProvider"] != "openai-codex" || settings["defaultModel"] != DefaultLawyerModel {
+		t.Fatalf("settings = %#v", settings)
+	}
+	assertBuiltinMCPDisabled(t, settings)
+	server := readJSONMap(t, filepath.Join(settingsDir, "mcp-adapter.json"))["mcpServers"].(map[string]any)["aard"].(map[string]any)
+	if server["url"] != "http://127.0.0.1:19780/mcp?case_id=case-1&role_id=plaintiff" || server["directTools"] != true {
+		t.Fatalf("server = %#v", server)
+	}
+	if len(state.secretFiles) != 2 {
+		t.Fatalf("secret files = %#v", state.secretFiles)
+	}
+	log := readFakeRuntimeLog(t)
+	for _, want := range []string{
+		"run --rm --name aard-case-1-plaintiff --network host",
+		"agentcourt-pi-sandbox --provider openai-codex --model " + DefaultLawyerModel + " --thinking " + DefaultLawyerThinking + " -e " + lawyersearch.PiExtension + " -e " + defaultPiMCPAdapter + " --mode json -p",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("runtime log missing %q:\n%s", want, log)
+		}
+	}
+	for _, unwanted := range []string{"OPENAI_API_KEY", lawyersearch.APIKeyEnv} {
+		if strings.Contains(log, unwanted) {
+			t.Fatalf("runtime log passes %s:\n%s", unwanted, log)
+		}
+	}
+	if err := state.cleanupSecrets(); err != nil {
+		t.Fatalf("cleanup secrets: %v", err)
+	}
+	for _, path := range state.secretFiles {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("secret file still exists %s: %v", path, err)
+		}
+	}
+}
+
+func TestStartPiLawyerWithBraveSearch(t *testing.T) {
+	state := newPiLawyerTestState(t, lawyerAuthConfig{Mode: "api-key"})
+	state.opts.LawyerSearch = lawyersearch.Brave
+	if err := state.startPiLawyer(context.Background(), "plaintiff", "19780"); err != nil {
+		t.Fatalf("start Pi lawyer: %v", err)
+	}
+	<-state.processes[0].finished
+	settingsDir := filepath.Join(state.opts.OutputDir, "pi-lawyer-plaintiff", ".pi", "agent")
+	servers := readJSONMap(t, filepath.Join(settingsDir, "mcp-adapter.json"))["mcpServers"].(map[string]any)
+	if _, ok := servers[lawyersearch.BraveServer]; !ok {
+		t.Fatalf("servers = %#v", servers)
+	}
+	log := readFakeRuntimeLog(t)
+	if !strings.Contains(log, "-e "+lawyersearch.APIKeyEnv+" ") {
+		t.Fatalf("runtime log does not pass %s:\n%s", lawyersearch.APIKeyEnv, log)
+	}
+	if strings.Contains(log, lawyersearch.PiExtension) {
+		t.Fatalf("runtime log loads the hosted search extension:\n%s", log)
+	}
+}
+
+func TestStartPiLawyerWithAPIKey(t *testing.T) {
+	state := newPiLawyerTestState(t, lawyerAuthConfig{Mode: "api-key"})
+	if err := state.startPiLawyer(context.Background(), "defendant", "19780"); err != nil {
+		t.Fatalf("start Pi lawyer: %v", err)
+	}
+	<-state.processes[0].finished
+	settingsDir := filepath.Join(state.opts.OutputDir, "pi-lawyer-defendant", ".pi", "agent")
+	if _, err := os.Stat(filepath.Join(settingsDir, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("Pi auth file exists: %v", err)
+	}
+	if readJSONMap(t, filepath.Join(settingsDir, "settings.json"))["defaultProvider"] != "openai" {
+		t.Fatalf("settings provider is not openai")
+	}
+	log := readFakeRuntimeLog(t)
+	for _, want := range []string{"-e OPENAI_API_KEY", "--provider openai --model"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("runtime log missing %q:\n%s", want, log)
+		}
+	}
+}
+
+func TestStopAgentsStopsNamedPodmanContainer(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := cmd.Process.Kill(); err != nil {
+			t.Errorf("kill sleep: %v", err)
+		}
+		if err := cmd.Wait(); err == nil {
+			t.Errorf("sleep exited without the kill signal")
+		}
+	})
+	state := &runState{
+		opts: Options{PodmanCommand: fakeContainerRuntime(t, 0, "")},
+		processes: []*processRecord{{
+			name:     "pi-lawyer-plaintiff",
+			kind:     "podman",
+			command:  cmd,
+			stopName: "aard-case-1-plaintiff",
+		}},
+	}
+	if err := state.stopAgents(); err != nil {
+		t.Fatalf("stopAgents: %v", err)
+	}
+	if got := readFakeRuntimeLog(t); got != "stop aard-case-1-plaintiff" {
+		t.Fatalf("runtime log = %q", got)
+	}
+}
+
+func newPiLawyerTestState(t *testing.T, auth lawyerAuthConfig) *runState {
+	t.Helper()
+	out := t.TempDir()
+	logDir := filepath.Join(out, "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("create log dir: %v", err)
+	}
+	return &runState{
+		opts: applyDefaults(Options{
+			OutputDir:              out,
+			CaseID:                 "case-1",
+			PodmanCommand:          fakeContainerRuntime(t, 0, ""),
+			PiImage:                "agentcourt-pi-sandbox",
+			LawyerInstructionsPath: filepath.Join("..", "..", "agent-instructions", "lawyer.md.tmpl"),
+		}),
+		logDir:     logDir,
+		token:      "token-1",
+		lawyerAuth: auth,
+		agentErrs:  make(chan error, 4),
+	}
+}
+
+func fakeContainerRuntime(t *testing.T, exitCode int, output string) string {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "runtime.log")
+	t.Setenv("FAKE_CONTAINER_RUNTIME_LOG", logPath)
+	t.Setenv("FAKE_CONTAINER_RUNTIME_EXIT", strconv.Itoa(exitCode))
+	t.Setenv("FAKE_CONTAINER_RUNTIME_OUTPUT", output)
+	path := filepath.Join(dir, "container-runtime")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_CONTAINER_RUNTIME_LOG"
+if [ -n "$FAKE_CONTAINER_RUNTIME_OUTPUT" ]; then
+    printf '%s\n' "$FAKE_CONTAINER_RUNTIME_OUTPUT" >&2
+fi
+exit "$FAKE_CONTAINER_RUNTIME_EXIT"
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake runtime: %v", err)
+	}
+	return path
+}
+
+func readFakeRuntimeLog(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(os.Getenv("FAKE_CONTAINER_RUNTIME_LOG"))
+	if err != nil {
+		t.Fatalf("read fake runtime log: %v", err)
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func assertBuiltinMCPDisabled(t *testing.T, settings map[string]any) {
+	t.Helper()
+	extensions, ok := settings["extensions"].([]any)
+	if !ok || len(extensions) != 1 || extensions[0] != "-builtin:mcp" {
+		t.Fatalf("settings extensions = %#v", settings["extensions"])
 	}
 }
 
 func TestOpenClawAuthArgsForAPIKey(t *testing.T) {
-	state := &runState{openClawAuth: openClawAuthConfig{Mode: "api-key"}}
+	state := &runState{lawyerAuth: lawyerAuthConfig{Mode: "api-key"}}
 	args, prefix, err := state.openClawAuthArgs("plaintiff")
 	if err != nil {
 		t.Fatalf("auth args: %v", err)
@@ -256,10 +571,10 @@ func TestOpenClawAuthArgsForAPIKey(t *testing.T) {
 
 func TestOpenClawAuthArgsForCodex(t *testing.T) {
 	out := t.TempDir()
-	source := writeCodexAuth(t, t.TempDir())
+	source := writeCodexAuth(t, t.TempDir(), testNow.Add(240*time.Hour))
 	state := &runState{
-		opts:         Options{OutputDir: out},
-		openClawAuth: openClawAuthConfig{Mode: "codex", CodexAuthPath: source},
+		opts:       Options{OutputDir: out},
+		lawyerAuth: lawyerAuthConfig{Mode: "codex", CodexAuthPath: source},
 	}
 	args, prefix, err := state.openClawAuthArgs("plaintiff")
 	if err != nil {
@@ -331,10 +646,10 @@ func TestOpenClawAuthArgsForCodexUsesAbsoluteMountPath(t *testing.T) {
 		}
 	})
 
-	source := writeCodexAuth(t, t.TempDir())
+	source := writeCodexAuth(t, t.TempDir(), testNow.Add(240*time.Hour))
 	state := &runState{
-		opts:         Options{OutputDir: "relative-out"},
-		openClawAuth: openClawAuthConfig{Mode: "codex", CodexAuthPath: source},
+		opts:       Options{OutputDir: "relative-out"},
+		lawyerAuth: lawyerAuthConfig{Mode: "codex", CodexAuthPath: source},
 	}
 	args, _, err := state.openClawAuthArgs("plaintiff")
 	if err != nil {
@@ -365,30 +680,102 @@ func TestEffectiveLawyerTurnTimeoutSeconds(t *testing.T) {
 	}
 }
 
-func TestOpenClawConfigPatchCommandUsesLawyerTimeout(t *testing.T) {
-	cmd, err := openClawConfigPatchCommand(900)
-	if err != nil {
-		t.Fatalf("config patch command: %v", err)
-	}
+func openClawConfigPatch(t *testing.T, cmd string) map[string]any {
+	t.Helper()
 	start := strings.Index(cmd, "\n")
 	end := strings.Index(cmd, "\nJSON\n")
 	if start < 0 || end < 0 || end <= start {
 		t.Fatalf("command does not contain JSON heredoc: %q", cmd)
 	}
-	raw := cmd[start+1 : end]
 	var patch map[string]any
-	if err := json.Unmarshal([]byte(raw), &patch); err != nil {
+	if err := json.Unmarshal([]byte(cmd[start+1:end]), &patch); err != nil {
 		t.Fatalf("decode patch: %v", err)
 	}
-	codex := patch["plugins"].(map[string]any)["entries"].(map[string]any)["codex"].(map[string]any)
-	if codex["enabled"] != true {
-		t.Fatalf("codex enabled = %#v", codex["enabled"])
+	return patch
+}
+
+func TestOpenClawConfigCommandSearchModes(t *testing.T) {
+	braveSet := `openclaw mcp set brave "$AARD_BRAVE_MCP_JSON"`
+	cases := []struct {
+		mode           string
+		hostedDisabled bool
+		brave          bool
+	}{
+		{lawyersearch.OpenAI, false, false},
+		{lawyersearch.Brave, true, true},
+		{lawyersearch.Both, false, true},
 	}
-	appServer := codex["config"].(map[string]any)["appServer"].(map[string]any)
-	for _, name := range []string{"turnCompletionIdleTimeoutMs", "postToolRawAssistantCompletionIdleTimeoutMs"} {
-		if appServer[name] != float64(900000) {
-			t.Fatalf("%s = %#v", name, appServer[name])
+	for _, tc := range cases {
+		cmd, err := openClawConfigCommand(tc.mode)
+		if err != nil {
+			t.Fatalf("config command %s: %v", tc.mode, err)
 		}
+		_, hasTools := openClawConfigPatch(t, cmd)["tools"]
+		if hasTools != tc.hostedDisabled {
+			t.Fatalf("mode %s: patch has tools = %v", tc.mode, hasTools)
+		}
+		if strings.Contains(cmd, braveSet) != tc.brave {
+			t.Fatalf("mode %s: command = %q", tc.mode, cmd)
+		}
+	}
+	cmd, err := openClawConfigCommand(lawyersearch.Brave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	search := openClawConfigPatch(t, cmd)["tools"].(map[string]any)["web"].(map[string]any)["search"].(map[string]any)
+	if search["enabled"] != false {
+		t.Fatalf("web search = %#v", search)
+	}
+}
+
+func TestOpenClawAgentCommandExitStatusAndTrajectory(t *testing.T) {
+	for _, agentExit := range []int{0, 7} {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "calls.log")
+		fake := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logPath + "'\nif [ \"$1\" = agent ]; then exit " + strconv.Itoa(agentExit) + "; fi\n"
+		if err := os.WriteFile(filepath.Join(dir, "openclaw"), []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", openClawAgentCommand("", "", "gpt-test", "low", 30))
+		cmd.Env = []string{
+			"PATH=" + dir + ":/usr/bin:/bin",
+			"AARD_MCP_NAME=aard",
+			"AARD_MCP_JSON={}",
+			"AARD_SESSION_KEY=agent:main:case:plaintiff",
+			"AARD_ASSIGNMENT=assignment",
+			"AARD_TRAJECTORY_WORKSPACE=/aard-trajectory",
+		}
+		status := 0
+		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatal(err)
+			}
+			status = exitErr.ExitCode()
+		}
+		if status != agentExit {
+			t.Fatalf("exit status = %d, want %d", status, agentExit)
+		}
+		calls, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "sessions export-trajectory --session-key agent:main:case:plaintiff --workspace /aard-trajectory --output attempt-1"
+		if !strings.Contains(string(calls), want) {
+			t.Fatalf("agent exit %d: calls missing %q:\n%s", agentExit, want, calls)
+		}
+	}
+}
+
+func TestOpenClawConfigCommandEnablesCodex(t *testing.T) {
+	cmd, err := openClawConfigCommand(lawyersearch.OpenAI)
+	if err != nil {
+		t.Fatalf("config command: %v", err)
+	}
+	patch := openClawConfigPatch(t, cmd)
+	codex := patch["plugins"].(map[string]any)["entries"].(map[string]any)["codex"].(map[string]any)
+	if len(codex) != 1 || codex["enabled"] != true {
+		t.Fatalf("codex entry = %#v", codex)
 	}
 	if !strings.Contains(cmd, "openclaw config patch --file /tmp/aard-openclaw-config.json") {
 		t.Fatalf("command = %q", cmd)
@@ -456,19 +843,39 @@ func TestValidateOptionsRejectsInvalidOpenClawNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("OPENROUTER_API_KEY", "key")
-	err := validateOptions(Options{
+	opts := Options{
 		ComplaintPath:           "complaint.md",
 		OutputDir:               dir,
 		CaseID:                  "case",
 		AutoLawyers:             DefaultAutoLawyers,
+		PlaintiffLawyerAgent:    LawyerAgentPi,
+		DefendantLawyerAgent:    LawyerAgentOpenClaw,
 		CouncilOutputLimitBytes: 1,
 		LawyerInstructionsPath:  instruction,
 		RemoteLawyerSkillPath:   instruction,
 		CouncilInstructionsPath: instruction,
 		OpenClawNetwork:         "bridge",
-	})
+		LawyerSearch:            DefaultLawyerSearch,
+	}
+	err := validateOptions(opts)
 	if err == nil || !strings.Contains(err.Error(), "invalid OpenClaw network") {
 		t.Fatalf("validateOptions error = %v", err)
+	}
+	opts.OpenClawNetwork = ""
+	if err := validateOptions(opts); err != nil {
+		t.Fatalf("validateOptions error = %v", err)
+	}
+	t.Setenv(lawyersearch.APIKeyEnv, "")
+	opts.LawyerSearch = lawyersearch.Brave
+	err = validateOptions(opts)
+	if err == nil || !strings.Contains(err.Error(), lawyersearch.APIKeyEnv) {
+		t.Fatalf("validateOptions search error = %v", err)
+	}
+	opts.LawyerSearch = DefaultLawyerSearch
+	opts.DefendantLawyerAgent = "codex"
+	err = validateOptions(opts)
+	if err == nil || !strings.Contains(err.Error(), `invalid lawyer agent "codex"`) {
+		t.Fatalf("validateOptions agent error = %v", err)
 	}
 }
 
@@ -838,10 +1245,27 @@ func readJSONMap(t *testing.T, path string) map[string]any {
 	return out
 }
 
-func writeCodexAuth(t *testing.T, dir string) string {
+func writeCodexAuth(t *testing.T, dir string, expires time.Time) string {
 	t.Helper()
+	claims, err := json.Marshal(map[string]any{
+		"exp":                         expires.Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "account-1"},
+	})
+	if err != nil {
+		t.Fatalf("marshal token claims: %v", err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"auth_mode": "chatgpt",
+		"tokens": map[string]any{
+			"access_token":  "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(claims) + ".c2ln",
+			"refresh_token": "refresh-1",
+			"account_id":    "account-1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal Codex auth: %v", err)
+	}
 	path := filepath.Join(dir, "auth.json")
-	raw := []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"test","refresh_token":"test"}}` + "\n")
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatalf("write Codex auth: %v", err)
 	}

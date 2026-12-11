@@ -32,7 +32,7 @@ The copied `.txt` files preserve the same starting record as the original exampl
 
 ## Suggested Run Command
 
-From `arb/`, after building `.bin/aar`, set `OPENROUTER_API_KEY` and provide Codex auth or `OPENAI_API_KEY` for the OpenClaw lawyers:
+From `arb/`, after building `.bin/aar`, set `OPENROUTER_API_KEY` and provide Codex auth or `OPENAI_API_KEY` for the lawyers:
 
 ```bash
 .bin/aar run \

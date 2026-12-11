@@ -87,7 +87,7 @@ func TestADCCreateTemplateUsesServiceDefaults(t *testing.T) {
 			t.Fatalf("ADC template includes %s: %s", unwanted, body)
 		}
 	}
-	for _, want := range []string{`"openclaw_auth": "codex"`, `"juror_personas": "../common/data/personas/pool.jsonl"`} {
+	for _, want := range []string{`"lawyer_auth": "codex"`, `"juror_personas": "../common/data/personas/pool.jsonl"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("ADC template missing %s: %s", want, body)
 		}

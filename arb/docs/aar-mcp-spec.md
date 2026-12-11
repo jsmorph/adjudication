@@ -75,10 +75,10 @@ Plaintiff and defendant lawyer sessions also expose:
 | `list_evidence` | List visible immutable record evidence. |
 | `stat_evidence` | Return metadata and read limits for one visible evidence item. |
 | `read_evidence_range` | Read a bounded byte range from visible evidence as base64. |
-| `begin_evidence_upload` | Begin a chunked evidence upload. |
+| `begin_evidence_upload` | Begin a chunked upload for evidence larger than `max_direct_submitted_evidence_bytes`. |
 | `write_evidence_chunk` | Write one base64 chunk into an upload session. |
 | `commit_evidence_upload` | Verify and admit a completed evidence upload. |
-| `submit_evidence` | Submit source evidence with provenance. |
+| `submit_evidence` | Submit source evidence with provenance: text in `content`, or base64 in `content_base64`, up to `max_direct_submitted_evidence_bytes`. |
 | `submit_decision` | Submit the final legal act for the current opportunity. |
 
 Observer sessions also expose:

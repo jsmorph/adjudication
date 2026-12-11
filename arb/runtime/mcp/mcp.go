@@ -498,10 +498,10 @@ func stableToolSpecs(session *mcpSession) []map[string]any {
 		mcpToolSpec("list_evidence", "List visible immutable record evidence.", emptyObjectSchema(), true),
 		mcpToolSpec("stat_evidence", "Return metadata and read limits for one visible evidence item.", evidenceIDSchema(), true),
 		mcpToolSpec("read_evidence_range", "Read a bounded byte range from one visible evidence item as base64.", readEvidenceRangeSchema(), true),
-		mcpToolSpec("begin_evidence_upload", "Begin a chunked evidence upload.", beginEvidenceUploadSchema(), false),
+		mcpToolSpec("begin_evidence_upload", "Begin a chunked upload for evidence larger than max_direct_submitted_evidence_bytes.", beginEvidenceUploadSchema(), false),
 		mcpToolSpec("write_evidence_chunk", "Write one base64 chunk into an upload session.", writeEvidenceChunkSchema(), false),
 		mcpToolSpec("commit_evidence_upload", "Verify and admit a completed evidence upload.", commitEvidenceUploadSchema(), false),
-		mcpToolSpec("submit_evidence", "Submit source evidence with provenance.", submittedEvidenceSchema(), false),
+		mcpToolSpec("submit_evidence", "Submit source evidence with provenance: text in content, or base64 in content_base64, up to max_direct_submitted_evidence_bytes.", submittedEvidenceSchema(), false),
 		mcpToolSpec("submit_decision", "Submit the final legal act for the current opportunity.", submitDecisionSchema(), false),
 	)
 }

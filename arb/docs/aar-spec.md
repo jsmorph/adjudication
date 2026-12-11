@@ -20,7 +20,7 @@ A nonzero `aar case` exit status reports process or runtime failure.  Examples i
 
 The direct service starts one `aar case` child for each created `/api/v1` case.  The service assigns the child's private case API address before startup, records the child process id, private case API base URL, stdout and stderr log paths, child exit code, parsed stdout summary, and service-level status.  After starting the child, the service polls `GET /health` on the assigned private case API base.  A successful health response marks the case `running`; startup timeout marks it `failed`.
 
-The Clerk service starts one full local `aar run` child for each ordinary `/clerk/v1` case.  A local Clerk-started run starts the case process, MCP server, local OpenClaw lawyers when configured, and Pi council agents when deliberation begins.  The service records run status in `clerk.json` under the run output directory, including attested execution metadata when the request uses attested mode.
+The Clerk service starts one full local `aar run` child for each ordinary `/clerk/v1` case.  A local Clerk-started run starts the case process, MCP server, local Pi or OpenClaw lawyers when configured, and Pi council agents when deliberation begins.  The service records run status in `clerk.json` under the run output directory, including attested execution metadata when the request uses attested mode.
 
 ## Common HTTP Rules
 
@@ -58,7 +58,7 @@ If a child has no final artifact yet, the result endpoint returns `ok: true`, th
 
 ### Clerk API
 
-`POST /clerk/v1/cases` starts a full local `aar run` child unless the request asks for another execution mode.  The ordinary JSON request mirrors `aar run` options in structured form.  Common fields include `example`, `complaint_path`, `case_files`, `out_dir`, `policy_path`, `council_size`, `evidence_standard`, `council_pool_path`, `openclaw_auth`, `openclaw_codex_auth_path`, `auto_lawyers`, `mcp_public_base_url`, `pi_image`, `pi_mcp_adapter`, and council output limits.
+`POST /clerk/v1/cases` starts a full local `aar run` child unless the request asks for another execution mode.  The ordinary JSON request mirrors `aar run` options in structured form.  Common fields include `example`, `complaint_path`, `case_files`, `out_dir`, `policy_path`, `council_size`, `evidence_standard`, `council_pool_path`, `lawyer_auth`, `lawyer_search`, `codex_auth_path`, `auto_lawyers`, `plaintiff_lawyer_agent`, `defendant_lawyer_agent`, `lawyer_model`, `lawyer_thinking`, `mcp_public_base_url`, `pi_image`, `pi_mcp_adapter`, and council output limits.
 
 The request may include `execution`.  If `execution` is omitted, the service uses local execution for compatibility with existing clients.  If `execution` is present, `execution.mode` is required and must be `local` or `attested`; local execution rejects nested attestation config.
 

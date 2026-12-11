@@ -14,7 +14,7 @@ The market asked whether Ukraine would agree to Trump's mineral deal before Apri
 
 The directory follows the `examples/ex03` pattern: `situation.md` states the proposition, and the remaining `.txt` files provide the starting record. The checked-in `complaint.md` supplies the current run input.  `aar complain` can regenerate it from `situation.md`.
 
-From `arb/`, after building `.bin/aar`, set `OPENROUTER_API_KEY` and provide Codex auth or `OPENAI_API_KEY` for the OpenClaw lawyers:
+From `arb/`, after building `.bin/aar`, set `OPENROUTER_API_KEY` and provide Codex auth or `OPENAI_API_KEY` for the lawyers:
 
 ```bash
 .bin/aar run \

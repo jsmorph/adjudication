@@ -21,8 +21,8 @@ The manual documents commands and HTTP APIs.  The attested runbook documents the
 | Go `1.25` | Builds the AARD runtime. |
 | Lean `4.36.0` and `lake` | Builds the Lean engine and proof tree. |
 | Docker | Runs OpenClaw lawyer containers in `aard run`. |
-| Podman | Runs Pi council containers in `aard run`. |
-| Codex `auth.json` or `OPENAI_API_KEY` | Authenticates OpenClaw lawyers. |
+| Podman | Runs Pi lawyer and council containers in `aard run`. |
+| Codex `auth.json` or `OPENAI_API_KEY` | Authenticates local lawyers. |
 | `OPENROUTER_API_KEY` | Authenticates current local Pi council pool entries that use OpenRouter. |
 | Attested AARD `dev` host | See [Attested AARD Dev Host Requirements](docs/attested-dev-host.md) for the remote Docker, S3, IAM, secret, and verification requirements. |
 
@@ -40,14 +40,14 @@ make prove
 
 ## First Run
 
-Run an example with OpenClaw lawyers using Codex auth and Pi council agents sampled from the shared pool:
+Run an example with Pi lawyers using Codex auth and Pi council agents sampled from the shared pool:
 
 ```bash
 export OPENROUTER_API_KEY=REPLACE_WITH_KEY
 
 .bin/aard run \
-  --openclaw-auth codex \
-  --openclaw-codex-auth PATH/TO/auth.json \
+  --lawyer-auth codex \
+  --codex-auth PATH/TO/auth.json \
   --council-pool ../common/data/personas/pool.jsonl \
   ex1
 ```
@@ -70,7 +70,7 @@ Start the Clerk service when cases should be created and managed through HTTP:
 | `docs/` | Rules, practice guide, evidence handling, policy notes, and council references. |
 | `engine/` | Lean degree-arbitration engine and proofs. |
 | `runtime/` | Go CLI, case runtime, HTTP APIs, MCP adapter, local run code, and service. |
-| `agent-instructions/` | Templates for OpenClaw lawyers, remote OpenClaw lawyers, and Pi council agents. |
+| `agent-instructions/` | Templates for local lawyers, remote OpenClaw lawyers, and Pi council agents. |
 | `examples/` | Example complaints and case packets. |
 | `prompts/` | Prompt templates used by the case runtime. |
 | `pool.jsonl` | Local council request-spec pool when present. |

@@ -254,6 +254,27 @@ func validateAttestedClerkRequest(req ClerkCreateRequest) error {
 	if req.AutoLawyers != "" {
 		fields = append(fields, "auto_lawyers")
 	}
+	if req.PlaintiffLawyerAgent != "" {
+		fields = append(fields, "plaintiff_lawyer_agent")
+	}
+	if req.DefendantLawyerAgent != "" {
+		fields = append(fields, "defendant_lawyer_agent")
+	}
+	if req.LawyerModel != "" {
+		fields = append(fields, "lawyer_model")
+	}
+	if req.LawyerThinking != "" {
+		fields = append(fields, "lawyer_thinking")
+	}
+	if req.LawyerSearch != "" {
+		fields = append(fields, "lawyer_search")
+	}
+	if req.LawyerAuth != "" {
+		fields = append(fields, "lawyer_auth")
+	}
+	if req.CodexAuthPath != "" {
+		fields = append(fields, "codex_auth_path")
+	}
 	if req.MCPPublicBaseURL != "" {
 		fields = append(fields, "mcp_public_base_url")
 	}
@@ -266,20 +287,8 @@ func validateAttestedClerkRequest(req ClerkCreateRequest) error {
 	if req.OpenClawImage != "" {
 		fields = append(fields, "openclaw_image")
 	}
-	if req.OpenClawModel != "" {
-		fields = append(fields, "openclaw_model")
-	}
-	if req.OpenClawThinking != "" {
-		fields = append(fields, "openclaw_thinking")
-	}
 	if req.OpenClawTimeoutSeconds != 0 {
 		fields = append(fields, "openclaw_timeout_seconds")
-	}
-	if req.OpenClawAuth != "" {
-		fields = append(fields, "openclaw_auth")
-	}
-	if req.OpenClawCodexAuthPath != "" {
-		fields = append(fields, "openclaw_codex_auth_path")
 	}
 	if req.OpenClawStartDelaySeconds != nil {
 		fields = append(fields, "openclaw_lawyer_start_delay_seconds")

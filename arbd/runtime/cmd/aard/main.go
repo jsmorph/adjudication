@@ -82,7 +82,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  case       Initialize an arbitration case from a complaint")
 	fmt.Fprintln(w, "  case-packet  Build an attested-run case packet")
 	fmt.Fprintln(w, "  mcp        Run the AARD MCP service")
-	fmt.Fprintln(w, "  run        Run one local case with OpenClaw lawyers and Pi council")
+	fmt.Fprintln(w, "  run        Run one local case with Pi or OpenClaw lawyers and a Pi council")
 	fmt.Fprintln(w, "  service    Run the multi-case AARD HTTP service")
 	fmt.Fprintln(w, "  complain   Draft complaint.md from a situation markdown file")
 	fmt.Fprintln(w, "  validate   Validate a complaint file")

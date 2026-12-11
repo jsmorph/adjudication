@@ -4,7 +4,7 @@
 
 Agent Arbitration, or AAR, runs a dispute about one proposition.  A complaint states the proposition, two lawyers build and argue the record, and a council decides whether the proposition has been demonstrated under the configured evidence standard.  The runtime keeps the case record, enforces turn order and limits, stores admitted evidence, records private lawyer work notes outside the record, and writes a final packet that can be inspected after the case ends.
 
-AAR supports several operating modes.  `aar case` runs one case and exposes HTTP APIs for lawyers, observers, and optional council members.  `aar run` starts a complete local arbitration with OpenClaw lawyer containers, a local MCP server, and Pi council agents.  `aar service` runs a long-lived HTTP service that can start and track many `aar run` cases through the Clerk API.  `aar mcp` exposes the case and role APIs through MCP for lawyers, observers, and council members that use MCP instead of direct HTTP.
+AAR supports several operating modes.  `aar case` runs one case and exposes HTTP APIs for lawyers, observers, and optional council members.  `aar run` starts a complete local arbitration with Pi or OpenClaw lawyer containers, a local MCP server, and Pi council agents.  `aar service` runs a long-lived HTTP service that can start and track many `aar run` cases through the Clerk API.  `aar mcp` exposes the case and role APIs through MCP for lawyers, observers, and council members that use MCP instead of direct HTTP.
 
 All commands in this document assume the working directory is `arb/` unless a command says otherwise.
 
@@ -12,7 +12,7 @@ All commands in this document assume the working directory is `arb/` unless a co
 
 A case process owns the arbitration.  It owns the current phase, turn order, deadlines, attempt budgets, evidence registry, work-note log, council roster, and final output packet.  Lawyers, observers, and council members are clients of that process.  They read the case and act through HTTP or MCP tools; they do not need filesystem mounts or private access to the case output directory.
 
-`aar run` is the complete one-case command.  It embeds the case process in the same Go process, starts an MCP server for the case, starts local OpenClaw lawyer containers according to `--auto-lawyers`, and starts Pi council agents when deliberation begins.  Its MCP server is part of the run and exits when the run ends.
+`aar run` is the complete one-case command.  It embeds the case process in the same Go process, starts an MCP server for the case, starts local Pi or OpenClaw lawyer containers according to `--auto-lawyers`, `--plaintiff-lawyer-agent`, and `--defendant-lawyer-agent`, and starts Pi council agents when deliberation begins.  Its MCP server is part of the run and exits when the run ends.
 
 `aar service` is the long-lived process.  Its Clerk API starts full `aar run` child processes and tracks them through `clerk.json` files in their output directories.  Its direct case API starts `aar case` child processes for direct HTTP testing and role-proxy use.  The service keeps two registries: Clerk cases are managed through `/clerk/v1`, while direct cases are managed through `/api/v1` and the service role proxies.
 
@@ -20,7 +20,7 @@ A case process owns the arbitration.  It owns the current phase, turn order, dea
 
 | Goal | Command |
 | --- | --- |
-| Run one complete local case with OpenClaw lawyers and Pi council agents. | `aar run EXAMPLE` or `aar run --complaint FILE`. |
+| Run one complete local case with local lawyers and Pi council agents. | `aar run EXAMPLE` or `aar run --complaint FILE`. |
 | Build a deterministic case packet for attested complaint input. | `aar case-packet --complaint FILE --packet case.tar.gz --manifest case-packet.json`. |
 | Run one complete case where one lawyer is an independently running OpenClaw. | `aar run --auto-lawyers defendant` for a remote plaintiff, or `aar run --auto-lawyers plaintiff` for a remote defendant. |
 | Start and track many full runs from an HTTP service. | `aar service`, then `POST /clerk/v1/cases`. |
@@ -52,11 +52,11 @@ Treat the output directory as the case record for one run.  Preserve `run.json`,
 | `runtime/cmd/aar/` | Go command-line package for `aar`. |
 | `runtime/proceeding/` | Case runner, Lawyer API, Council API, evidence storage, rendering, and policy logic. |
 | `runtime/mcp/` | MCP server that forwards tool calls to the Lawyer and Council APIs. |
-| `runtime/localrun/` | `aar run`: local orchestration for OpenClaw lawyers, MCP, and Pi council agents. |
+| `runtime/localrun/` | `aar run`: local orchestration for lawyers, MCP, and Pi council agents. |
 | `runtime/service/` | `aar service`: long-running HTTP service, role API proxy, and Clerk API. |
 | `engine/` | Lean arbitration engine used by the Go runtime. |
 | `prompts/` | Lawyer prompt files used by the case runner. |
-| `agent-instructions/` | Templates given to OpenClaw lawyers and Pi council agents by `aar run`. |
+| `agent-instructions/` | Templates given to lawyers and Pi council agents by `aar run`. |
 | `examples/` | Example cases.  Examples contain a complaint or a situation file from which `aar complain` generates one, plus optional supporting case files. |
 | `pool.jsonl` | Local council pool used by `aar run` when present. |
 | `personas/` | Persona files referenced by the council pool. |
@@ -81,13 +81,15 @@ The full test command for the Go runtime is:
 go test -count=1 ./runtime/...
 ```
 
-`aar run` uses Docker for OpenClaw lawyer containers and Podman for Pi council agents.  The default OpenClaw image is `ghcr.io/openclaw/openclaw:latest`; the default OpenClaw model is `gpt-5.5` with thinking set to `low`.  The default Pi image is `agentcourt-pi-sandbox`, unless `PI_CONTAINER_IMAGE` is set and `--pi-image` is omitted.  The default Pi MCP adapter path is `/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter`, which the shared Pi image builds from pinned `pi-mcp-adapter@2.11.0`.
+`aar run` uses Docker for OpenClaw lawyer containers and Podman for Pi lawyers and Pi council agents.  Lawyers default to Pi, and `--plaintiff-lawyer-agent` and `--defendant-lawyer-agent` select `openclaw` or `pi` for each side.  Both agents use `--lawyer-model`, default `gpt-6.2-sol`, and `--lawyer-thinking`, default `medium`.  The default OpenClaw image is `agentcourt-openclaw`, built from the [OpenClaw image](../common/openclaw-container/README.md) directory.  The default Pi image is `agentcourt-pi-sandbox`, unless `PI_CONTAINER_IMAGE` is set and `--pi-image` is omitted.  The default Pi MCP adapter path is `/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter`, which the shared Pi image builds from pinned `pi-mcp-adapter@7.0.1`. The runtime sets the adapter's `outputGuard.maxBytes` to 128 KiB, about 60,000 tokens at the 2.1 bytes per token measured for council MCP results, so one result fits in the 128,000-token context that Pi assumes for a model.  The adapter cuts a larger MCP result short and saves the full text to a file in the agent's home, and the lawyer and council instructions tell the agent to read that file.
 
 Pi council agents require `OPENROUTER_API_KEY`.  `aar run` validates that the variable exists before starting.  Council model, provider, quantization, and persona come from the selected entries in `pool.jsonl`; AAR passes those request-spec entries to Pi without deriving a separate model string.
 
-OpenClaw lawyers can use a Codex auth file or `OPENAI_API_KEY`.  The usual local path is Codex auth: `--openclaw-auth codex --openclaw-codex-auth PATH`.  If `--openclaw-auth auto` is used, AAR first looks for a readable Codex auth file and then falls back to `OPENAI_API_KEY`.  The default Codex auth path is `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, otherwise `$HOME/.codex/auth.json`.
+Lawyers can use a Codex auth file or `OPENAI_API_KEY`.  The usual local path is Codex auth: `--lawyer-auth codex --codex-auth PATH`.  With `--lawyer-auth auto`, the default, AAR first looks for a Codex auth file with a ChatGPT access token and then falls back to `OPENAI_API_KEY`.  The default Codex auth path is `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, otherwise `$HOME/.codex/auth.json`.  A local Pi lawyer with Codex auth needs an access token that stays valid for at least 24 hours, because Pi receives no refresh token.  `codex login` issues a new token.
 
-An environment file used by examples should export `OPENROUTER_API_KEY`.  It may also export `OPENAI_API_KEY` if OpenClaw lawyers will use API-key mode.  Codex auth mode reads `auth.json` from the path supplied by `--openclaw-codex-auth`.
+`--lawyer-search` selects the web search tools of both lawyers.  `openai`, the default, gives each agent OpenAI's hosted `web_search` tool: OpenClaw uses its own Codex search, and a Pi lawyer loads an extension from the Pi image that adds the tool to each model request.  `brave` turns hosted search off and gives both agents Brave's MCP server with `brave_web_search` and `brave_news_search`.  `both` gives each agent both kinds of search.  `brave` and `both` require `BRAVE_API_KEY`, which the lawyer containers receive and the models can read.  Neither image contains a browser.
+
+An environment file used by examples should export `OPENROUTER_API_KEY`.  It may also export `OPENAI_API_KEY` if lawyers will use API-key mode.  Codex auth mode reads `auth.json` from the path supplied by `--codex-auth`.
 
 ```bash
 export OPENROUTER_API_KEY=REPLACE_WITH_KEY
@@ -148,7 +150,7 @@ Use `--file` to provide explicit initial evidence.  The flag may be repeated.  S
 | `aar case-packet` | Build `case.tar.gz` and `case-packet.json` for attested complaint input. |
 | `aar case` | Run one case and expose the private Lawyer and optional Council APIs. |
 | `aar mcp` | Run an MCP server that forwards tools to a Case API or service API base. |
-| `aar run` | Run one complete local arbitration with OpenClaw lawyers and Pi council agents. |
+| `aar run` | Run one complete local arbitration with local lawyers and Pi council agents. |
 | `aar council-replay` | Re-run one council member against a saved AAR output packet. |
 | `aar juror-replay` | Run one fresh juror deliberation from a saved AAR output packet with an explicit model config and persona. |
 | `aar verify-certificate` | Replay-check `certificate.json` against `state.json` using the Lean engine. |
@@ -315,7 +317,7 @@ The first MCP tool call should be `wait_for_opportunity`.  If it returns `state:
 
 ## `aar run`
 
-`aar run` runs one full arbitration.  It starts the case runner, starts the local MCP server, starts OpenClaw lawyers according to `--auto-lawyers`, starts Pi council members when they are ready to deliberate, and writes `local-run.json` in addition to the normal case packet.  It starts the case runner with the Council API backend so Pi council agents can deliberate through MCP instead of direct model calls inside the case runner.
+`aar run` runs one full arbitration.  It starts the case runner, starts the local MCP server, starts lawyers according to `--auto-lawyers`, `--plaintiff-lawyer-agent`, and `--defendant-lawyer-agent`, starts Pi council members when they are ready to deliberate, and writes `local-run.json` in addition to the normal case packet.  It starts the case runner with the Council API backend so Pi council agents can deliberate through MCP instead of direct model calls inside the case runner.
 
 Basic example:
 
@@ -327,13 +329,13 @@ set +a
 pool="$(pwd)/pool.jsonl"
 
 .bin/aar run \
-  --openclaw-auth codex \
-  --openclaw-codex-auth "$HOME/.codex/auth.json" \
+  --lawyer-auth codex \
+  --codex-auth "$HOME/.codex/auth.json" \
   --council-pool "$pool" \
   ex01
 ```
 
-`aar run` accepts at most one example name, placed after all flags.  When the example name is present, it uses `examples/EXAMPLE/complaint.md`, creates a case id like `arb-ex01-YYYYMMDDHHMMSS`, and writes output under `out/EXAMPLE-openclaw-pi-YYYYMMDDHHMMSS` unless `--out-dir` is set.  Without an example name, it requires an explicit complaint path and uses a generated case id like `arb-YYYYMMDDHHMMSS`.
+`aar run` accepts at most one example name, placed after all flags.  When the example name is present, it uses `examples/EXAMPLE/complaint.md`, creates a case id like `arb-ex01-YYYYMMDDHHMMSS`, and writes output under `out/EXAMPLE-PLAINTIFFAGENT-DEFENDANTAGENT-YYYYMMDDHHMMSS`, such as `out/ex01-pi-pi-YYYYMMDDHHMMSS`, unless `--out-dir` is set.  Without an example name, it requires an explicit complaint path and uses a generated case id like `arb-YYYYMMDDHHMMSS`.
 
 Important run flags:
 
@@ -357,20 +359,23 @@ Important run flags:
 | `--engine` | Lean engine binary. |
 | `--run-id` | Run id override. |
 | `--case-id` | Case id override. |
-| `--lawyer-instructions` | OpenClaw lawyer instruction template. |
+| `--lawyer-instructions` | Lawyer instruction template. |
 | `--remote-lawyer-skill` | Remote OpenClaw lawyer skill template. |
 | `--council-instructions` | Pi council instruction template. |
 | `--auto-lawyers` | `both`, `plaintiff`, or `defendant`.  Default: `both`. |
+| `--plaintiff-lawyer-agent` | `openclaw` or `pi` for a locally started plaintiff lawyer.  Default: `pi`. |
+| `--defendant-lawyer-agent` | `openclaw` or `pi` for a locally started defendant lawyer.  Default: `pi`. |
+| `--lawyer-model` | Lawyer model.  Default: `gpt-6.2-sol`. |
+| `--lawyer-thinking` | Lawyer thinking level.  Default: `medium`. |
+| `--lawyer-auth` | `auto`, `codex`, or `api-key`.  Default: `auto`. |
+| `--lawyer-search` | `openai`, `brave`, or `both`.  Default: `openai`.  `brave` and `both` require `BRAVE_API_KEY`. |
+| `--codex-auth` | Codex `auth.json` path. |
 | `--mcp-public-base-url` | Public MCP base URL for remote lawyers. |
 | `--docker` | Docker command.  Default: `docker`. |
 | `--podman` | Podman command.  Default: `podman`. |
 | `--openclaw-image` | OpenClaw container image. |
-| `--openclaw-model` | OpenClaw model.  Default: `gpt-5.5`. |
-| `--openclaw-thinking` | OpenClaw thinking setting.  Default: `low`. |
 | `--openclaw-timeout-seconds` | OpenClaw agent timeout.  Default: 3600 seconds. |
-| `--openclaw-auth` | `auto`, `codex`, or `api-key`. |
-| `--openclaw-codex-auth` | Codex `auth.json` path. |
-| `--openclaw-lawyer-start-delay-seconds` | Delay between plaintiff and defendant container starts.  Default: 15 seconds. |
+| `--openclaw-lawyer-start-delay-seconds` | Delay between plaintiff and defendant container starts when both sides use OpenClaw.  Default: 15 seconds. |
 | `--openclaw-network` | Docker network for OpenClaw lawyers: `host` or empty. |
 | `--pi-image` | Pi container image. |
 | `--pi-mcp-adapter` | Pi MCP adapter path or package source. |
@@ -380,7 +385,7 @@ Important run flags:
 
 The council output limit is enforced by the local `aar run` process while it monitors compacted Pi stdout logs and stderr byte counts.  Pi can emit JSON `message_update` records whose `thinking` or `text` fields repeat accumulated content.  The local runner compacts prefix-repeated content before writing and counting the stdout log, preserving only the new tail and adding `aar_log_filter.message: "earlier repeated message_update events dropped"`.  A council process that writes large non-repeated output can still exceed the configured limit, and the process can write more than the limit before the next monitor check kills it.  The failure event records the configured limit, bytes written, stdout bytes, stderr bytes, process name, process error, and failed council member.
 
-`aar run` writes one pid file per child process in the output directory.  It writes MCP logs under `logs/mcp.stderr`, lawyer and council process logs under `logs/`, final case artifacts in the output root, and `local-run.json` with run-level settings.  After completion, it prints one final JSON result to stdout.  The process exits when the case reaches a terminal state or when an agent/process error requires termination.
+`aar run` writes one pid file per child process in the output directory.  It writes MCP logs under `logs/mcp.stderr`, lawyer and council process logs under `logs/`, final case artifacts in the output root, and `local-run.json` with run-level settings.  For each OpenClaw lawyer, `logs/openclaw-ROLE-trajectory/` holds the session transcript that `openclaw sessions export-trajectory` writes: `attempt-N` after an agent attempt ends, and `stop` when the runner stops a running container.  The transcript records tool calls and results, and it records no hosted web search, which runs inside Codex.  After completion, it prints one final JSON result to stdout.  The process exits when the case reaches a terminal state or when an agent/process error requires termination.
 
 ## `aar council-replay`
 
@@ -603,11 +608,13 @@ Common failures have specific causes:
 | Pi image or container command failure | The configured container command cannot run the Pi image. | Check `docker image inspect agentcourt-pi-sandbox:latest` or the matching Podman image, then use `--podman docker` or `--podman podman` consistently. |
 | Missing prompt or instruction template | The command ran from a directory where default relative paths do not exist. | Run from `arb/`, or pass `--prompt-dir arb/prompts` and `--council-instructions arb/agent-instructions/pi-council.md.tmpl`. |
 
-The replay output can include a large `pi-MEMBER/` filesystem because Pi installs or caches runtime packages inside the replay home.  The replay runner removes generated secret files such as `.mcp.json` and Pi `auth.json` before returning, including failed Pi-start paths.  Keep `input.json`, `prompt.txt`, `result.json`, `tool-calls.ndjson`, `juror-replay.json`, and `logs/` when publishing or comparing replay behavior.
+The replay output can include a large `pi-MEMBER/` filesystem because Pi installs or caches runtime packages inside the replay home.  The replay runner removes generated secret files such as `mcp-adapter.json` and Pi `auth.json` before returning, including failed Pi-start paths.  Keep `input.json`, `prompt.txt`, `result.json`, `tool-calls.ndjson`, `juror-replay.json`, and `logs/` when publishing or comparing replay behavior.
 
-## OpenClaw Lawyer Auth
+## Lawyer Auth
 
-Codex auth mode copies only `auth.json` into a per-lawyer Codex home under the run output directory, mounts that directory into the OpenClaw container as `/aar-codex`, and sets `CODEX_HOME=/aar-codex`.  The container command unsets `OPENAI_API_KEY`, reads the staged access token, and imports it into OpenClaw with `openclaw models auth paste-token --provider openai --profile-id openai:codex`.  `aar run` removes those staged Codex homes during normal cleanup; an interrupted process can leave a staged copy behind and should be checked before preserving or sharing the run directory.
+A Pi lawyer in Codex auth mode receives `.pi/agent/auth.json` in its home directory, `pi-lawyer-ROLE/` under the run output directory.  The file holds an `openai-codex` entry with the access token, its expiry, and the account id from `auth.json`, and an empty refresh token, so the Pi process cannot refresh the token and invalidate the operator's Codex login.  `aar run` deletes that file and `mcp-adapter.json`, which holds the MCP bearer token, during cleanup.  The rest of the home directory, including the case journal `aar-work-notes.md`, stays in the output directory.
+
+For an OpenClaw lawyer, Codex auth mode copies only `auth.json` into a per-lawyer Codex home under the run output directory, mounts that directory into the OpenClaw container as `/aar-codex`, and sets `CODEX_HOME=/aar-codex`.  The container command unsets `OPENAI_API_KEY`, reads the staged access token, and imports it into OpenClaw with `openclaw models auth paste-token --provider openai --profile-id openai:codex`.  `aar run` removes those staged Codex homes during normal cleanup; an interrupted process can leave a staged copy behind and should be checked before preserving or sharing the run directory.
 
 Use this command shape for local runs:
 
@@ -615,17 +622,17 @@ Use this command shape for local runs:
 pool="$(pwd)/pool.jsonl"
 
 .bin/aar run \
-  --openclaw-auth codex \
-  --openclaw-codex-auth "$HOME/.codex/auth.json" \
+  --lawyer-auth codex \
+  --codex-auth "$HOME/.codex/auth.json" \
   --council-pool "$pool" \
   ex04
 ```
 
-API-key mode is supported by the code.  It requires `OPENAI_API_KEY` and passes that variable into the OpenClaw container.  Use it only when the deployment intentionally uses Platform API billing for OpenClaw lawyers.
+API-key mode is supported by the code.  It requires `OPENAI_API_KEY` and passes that variable into the lawyer container, where Pi uses its `openai` provider.  Use it only when the deployment intentionally uses Platform API billing for lawyers.
 
 ## Secrets And Access
 
-Treat Codex `auth.json`, copied per-lawyer Codex homes, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, service bearer tokens, MCP bearer tokens, and generated remote-lawyer skill files as secrets.  The generated remote-lawyer skill contains an MCP server JSON object with the MCP server bearer token and the assigned case and role parameters.  Give that file only to the OpenClaw instance assigned to that role.
+Treat Codex `auth.json`, copied per-lawyer Codex homes, Pi lawyer `auth.json` files, `mcp-adapter.json` files, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, service bearer tokens, MCP bearer tokens, and generated remote-lawyer skill files as secrets.  The generated remote-lawyer skill contains an MCP server JSON object with the MCP server bearer token and the assigned case and role parameters.  Give that file only to the OpenClaw instance assigned to that role.
 
 Run packets can contain case evidence, filings, private lawyer work notes, and process logs.  They should be handled as case material.  The command examples use placeholder environment files and hostnames so the manual can be copied without exposing local credentials or machine names.
 
@@ -649,8 +656,8 @@ pool="$(pwd)/pool.jsonl"
   --auto-lawyers defendant \
   --mcp-listen 0.0.0.0:8001 \
   --mcp-public-base-url "http://${AAR_HOST}:8001" \
-  --openclaw-auth codex \
-  --openclaw-codex-auth "$HOME/.codex/auth.json" \
+  --lawyer-auth codex \
+  --codex-auth "$HOME/.codex/auth.json" \
   --council-pool "$pool" \
   ex01
 ```
@@ -736,8 +743,8 @@ curl -sS -X POST http://127.0.0.1:19770/clerk/v1/cases \
   --data @- <<EOF
 {
     "example": "ex01",
-    "openclaw_auth": "codex",
-    "openclaw_codex_auth_path": "$HOME/.codex/auth.json",
+    "lawyer_auth": "codex",
+    "codex_auth_path": "$HOME/.codex/auth.json",
     "council_pool_path": "$pool"
 }
 EOF
@@ -756,8 +763,8 @@ curl -sS -X POST http://127.0.0.1:19770/clerk/v1/cases \
     "complaint_path": "work/my-case/complaint.md",
     "case_files": ["work/my-case/source-a.pdf", "work/my-case/source-b.txt"],
     "out_dir": "arb-custom-20260603123000",
-    "openclaw_auth": "codex",
-    "openclaw_codex_auth_path": "$HOME/.codex/auth.json",
+    "lawyer_auth": "codex",
+    "codex_auth_path": "$HOME/.codex/auth.json",
     "council_pool_path": "$pool"
 }
 EOF
@@ -908,20 +915,23 @@ Clerk create request fields mirror `aar run` options in structured JSON:
 | `max_response_bytes` | Runtime response byte limit. |
 | `invalid_attempt_limit` | Invalid attempt limit. |
 | `engine_path` | Lean engine binary. |
-| `lawyer_instructions` | OpenClaw lawyer instruction template. |
+| `lawyer_instructions` | Lawyer instruction template. |
 | `remote_lawyer_skill` | Remote lawyer skill template. |
 | `council_instructions` | Pi council instruction template. |
 | `auto_lawyers` | `both`, `plaintiff`, or `defendant`. |
+| `plaintiff_lawyer_agent` | `openclaw` or `pi` for a locally started plaintiff lawyer. |
+| `defendant_lawyer_agent` | `openclaw` or `pi` for a locally started defendant lawyer. |
+| `lawyer_model` | Lawyer model. |
+| `lawyer_thinking` | Lawyer thinking level. |
+| `lawyer_auth` | `auto`, `codex`, or `api-key`. |
+| `lawyer_search` | `openai`, `brave`, or `both`. |
+| `codex_auth_path` | Codex `auth.json` path. |
 | `mcp_public_base_url` | Public MCP base URL for remote lawyers. |
 | `docker_command` | Docker command. |
 | `podman_command` | Podman command. |
 | `openclaw_image` | OpenClaw image. |
-| `openclaw_model` | OpenClaw model. |
-| `openclaw_thinking` | OpenClaw thinking setting. |
 | `openclaw_timeout_seconds` | OpenClaw agent timeout. |
-| `openclaw_auth` | `auto`, `codex`, or `api-key`. |
-| `openclaw_codex_auth_path` | Codex `auth.json` path. |
-| `openclaw_lawyer_start_delay_seconds` | Delay between local OpenClaw lawyer starts. |
+| `openclaw_lawyer_start_delay_seconds` | Delay between local OpenClaw lawyer starts when both sides use OpenClaw. |
 | `pi_image` | Pi container image. |
 | `pi_mcp_adapter` | Pi MCP adapter path or package source. |
 | `council_output_limit_bytes` | Total stdout plus stderr limit per Pi council process. |
@@ -1034,7 +1044,7 @@ The policy file controls procedure: council size, evidence standard, vote thresh
 
 Policy validation rejects a zero council size, a zero decision threshold, a threshold above the council size, and any threshold that is not a strict majority.  The strict-majority rule prevents one vote distribution from satisfying both substantive outcomes.  The engine enforces rules that change the legal state, including phase order, filing limits, vote thresholds, deliberation rounds, and admitted-material counts.  Go enforces transport limits and byte-transfer budgets before material reaches the engine.
 
-Important default runtime limits are 900 seconds per lawyer turn for `aar run`, 900 seconds per council turn for `aar run`, 128 KiB parsed response size for direct model responses, three invalid attempts per opportunity, and 4096 council output tokens.  `aar case` uses that token cap for direct council model calls.  `aar run` also writes that cap into Pi model configuration when the selected `pool.jsonl` entry does not specify `max_tokens` or `max_output_tokens`.  `aar case` direct council timeout defaults to 240 seconds unless overridden.  `aar run` gives lawyers and council members longer turn windows because OpenClaw and Pi agents may search, analyze, and call several tools.
+Important default runtime limits are 900 seconds per lawyer turn for `aar run`, 900 seconds per council turn for `aar run`, 128 KiB parsed response size for direct model responses, three invalid attempts per opportunity, and 4096 council output tokens.  `aar case` uses that token cap for direct council model calls.  `aar run` writes a 16384-token per-response cap into each Pi council member's model configuration when the selected `pool.jsonl` entry does not specify `max_tokens` or `max_output_tokens`, and the council instructions state the cap.  A Pi reply that reaches the cap ends the member's process before it votes.  `aar case` direct council timeout defaults to 240 seconds unless overridden.  `aar run` gives lawyers and council members longer turn windows because OpenClaw and Pi agents may search, analyze, and call several tools.
 
 A lawyer failure fails the case.  Examples include deadline expiration and exhausting invalid attempts.  A council member failure dismisses that member, records the failure, and lets the case continue under council rules.
 
@@ -1054,7 +1064,7 @@ List available examples:
 find examples -maxdepth 2 -name complaint.md -printf '%h\n' | sort
 ```
 
-Run `ex01` with local OpenClaw lawyers and Pi council:
+Run `ex01` with local Pi lawyers and Pi council:
 
 ```bash
 set -a
@@ -1064,8 +1074,8 @@ set +a
 pool="$(pwd)/pool.jsonl"
 
 .bin/aar run \
-  --openclaw-auth codex \
-  --openclaw-codex-auth "$HOME/.codex/auth.json" \
+  --lawyer-auth codex \
+  --codex-auth "$HOME/.codex/auth.json" \
   --council-pool "$pool" \
   ex01
 ```
@@ -1078,8 +1088,8 @@ pool="$(pwd)/pool.jsonl"
 
 .bin/aar run \
   --out-dir "$out" \
-  --openclaw-auth codex \
-  --openclaw-codex-auth "$HOME/.codex/auth.json" \
+  --lawyer-auth codex \
+  --codex-auth "$HOME/.codex/auth.json" \
   --council-pool "$pool" \
   ex04
 ```
@@ -1101,8 +1111,8 @@ curl -sS -X POST http://127.0.0.1:19770/clerk/v1/cases \
   --data @- <<EOF
 {
     "example": "ex01",
-    "openclaw_auth": "codex",
-    "openclaw_codex_auth_path": "$HOME/.codex/auth.json",
+    "lawyer_auth": "codex",
+    "codex_auth_path": "$HOME/.codex/auth.json",
     "council_pool_path": "$(pwd)/pool.jsonl"
 }
 EOF

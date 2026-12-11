@@ -661,6 +661,48 @@ func TestPreflightCouncilCandidatesFailsWhenAvailablePoolExhausted(t *testing.T)
 	}
 }
 
+type unavailableCouncilClient struct {
+	models []string
+	tools  [][]map[string]any
+}
+
+func (c *unavailableCouncilClient) CreateResponseWithRequestSpec(_ context.Context, spec modelrequest.Spec, _ []map[string]any, tools []map[string]any, _ string) (openaiapi.Response, error) {
+	c.models = append(c.models, spec.UpstreamModel())
+	c.tools = append(c.tools, tools)
+	return openaiapi.Response{}, fmt.Errorf("404 %s unavailable", spec.UpstreamModel())
+}
+
+func TestSampleAvailableCouncilChecksCouncilAPISeats(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "p.md"), []byte("Persona.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	poolPath := filepath.Join(dir, "pool.jsonl")
+	if err := os.WriteFile(poolPath, []byte(`{"endpoint":"openrouter","model":"gone/model","persona":"p.md"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	policy := DefaultPolicy()
+	policy.CouncilSize = 1
+	cfg := Config{
+		CommonRoot:      dir,
+		CouncilPoolPath: poolPath,
+		Policy:          policy,
+		Runtime:         DefaultRuntimeLimits(),
+		CouncilBackend:  councilBackendAPI,
+	}
+	client := &unavailableCouncilClient{}
+	_, _, err := sampleAvailableCouncil(context.Background(), cfg, client)
+	if err == nil || !strings.Contains(err.Error(), "could not seat C1") {
+		t.Fatalf("sampleAvailableCouncil error = %v, want seating failure", err)
+	}
+	if !slices.Equal(client.models, []string{"gone/model"}) {
+		t.Fatalf("checked models = %#v, want gone/model", client.models)
+	}
+	if len(client.tools[0]) != 1 || client.tools[0][0]["name"] != "ready" {
+		t.Fatalf("check tools = %#v, want one ready tool", client.tools[0])
+	}
+}
+
 func TestValidateAttorneyPayloadAllowsSupplementalMaterialsInRebuttal(t *testing.T) {
 	policy := DefaultPolicy()
 	fileByID := map[string]CaseFile{

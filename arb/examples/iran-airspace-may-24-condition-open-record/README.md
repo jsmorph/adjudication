@@ -10,7 +10,7 @@ By May 24, 2026, 11:59 PM ET, Iran initiated a major non-weather closure of its 
 
 ## Run
 
-From `arb/`, after `make build`, export `OPENROUTER_API_KEY` and provide a readable Codex auth file or `OPENAI_API_KEY` for the OpenClaw lawyers:
+From `arb/`, after `make build`, export `OPENROUTER_API_KEY` and provide a readable Codex auth file or `OPENAI_API_KEY` for the lawyers:
 
 ```bash
 stamp="$(date -u +%Y%m%d-%H%M%S)"
@@ -31,4 +31,4 @@ mkdir -p "$batch"
 
 The explicit `--file` argument prevents automatic directory scanning from admitting local notes or generated artifacts as initial evidence.
 
-`aar run` starts OpenClaw lawyers and Pi council agents.  The [manual](../../manual.md#aar-case) describes `aar case` for callers that manage lawyer clients through HTTP.
+`aar run` starts Pi or OpenClaw lawyers and Pi council agents.  The [manual](../../manual.md#aar-case) describes `aar case` for callers that manage lawyer clients through HTTP.

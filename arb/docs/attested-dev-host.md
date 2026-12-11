@@ -89,7 +89,7 @@ The `dev` host role needs all generic `attest` runner permissions because the lo
 | `dev` host role when passing `ec2-nix-builder` | `iam:PassRole` on the role attached to the `ec2-nix-builder` instance profile. |
 | Launched exec instance profile | S3 read/write actions above; no EC2 launch action is required by the current AAR exec path. |
 
-The launched exec instance needs outbound network access.  It reads S3, starts Docker, runs OpenClaw lawyer containers, runs Pi council containers, and those agents call their configured providers.  The current run path uses `OPENROUTER_API_KEY` for the Pi council pool and Codex auth for OpenClaw.
+The launched exec instance needs outbound network access.  It reads S3, starts Docker, runs lawyer containers, runs Pi council containers, and those agents call their configured providers.  The current run path uses `OPENROUTER_API_KEY` for the Pi council pool and Codex auth for the lawyers.
 
 ## Secret Files
 

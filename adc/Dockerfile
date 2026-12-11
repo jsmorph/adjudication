@@ -2,8 +2,8 @@
 
 ARG ADJUDICATION_REPO=https://github.com/jsmorph/adjudication.git
 ARG ADJUDICATION_REF=arbattest
-ARG PI_CODING_AGENT_PACKAGE=@earendil-works/pi-coding-agent@0.78.0
-ARG PI_MCP_ADAPTER_PACKAGE=pi-mcp-adapter@2.11.0
+ARG PI_CODING_AGENT_PACKAGE=@earendil-works/pi-coding-agent@1.8.0
+ARG PI_MCP_ADAPTER_PACKAGE=pi-mcp-adapter@7.0.1
 
 FROM golang:1.25-trixie AS build
 
@@ -59,6 +59,8 @@ RUN npm install -g node@22.19.0 \
     && npm install --prefix /opt/pi-extensions/pi-mcp-adapter "${PI_MCP_ADAPTER_PACKAGE}" --legacy-peer-deps \
     && chmod -R a+rX /opt/pi-extensions \
     && npm cache clean --force
+
+COPY --from=build /src/adjudication/common/pi-container/extensions/openai-web-search.ts /opt/pi-extensions/openai-web-search.ts
 
 RUN useradd -m user \
     && echo 'user ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/user

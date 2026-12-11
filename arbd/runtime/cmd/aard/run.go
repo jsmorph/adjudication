@@ -41,19 +41,22 @@ func runLocal(ctx context.Context, args []string, stdout io.Writer, stderr io.Wr
 	enginePath := fs.String("engine", proceeding.DefaultEnginePath(), "Lean engine binary")
 	runID := fs.String("run-id", "", "Run ID override")
 	caseID := fs.String("case-id", "", "Case ID")
-	lawyerInstructions := fs.String("lawyer-instructions", localrun.DefaultLawyerInstructionsPath(), "OpenClaw lawyer instruction template")
+	lawyerInstructions := fs.String("lawyer-instructions", localrun.DefaultLawyerInstructionsPath(), "Lawyer instruction template")
 	remoteLawyerSkill := fs.String("remote-lawyer-skill", localrun.DefaultRemoteLawyerSkillPath(), "OpenClaw remote lawyer skill template")
 	councilInstructions := fs.String("council-instructions", localrun.DefaultCouncilInstructionsPath(), "Pi council instruction template")
-	autoLawyers := fs.String("auto-lawyers", localrun.DefaultAutoLawyers, "OpenClaw lawyers started by aard run: both, plaintiff, or defendant")
+	autoLawyers := fs.String("auto-lawyers", localrun.DefaultAutoLawyers, "Lawyers started by aard run: both, plaintiff, or defendant")
+	plaintiffLawyerAgent := fs.String("plaintiff-lawyer-agent", localrun.DefaultLawyerAgent, "Agent for a locally started plaintiff lawyer: openclaw or pi")
+	defendantLawyerAgent := fs.String("defendant-lawyer-agent", localrun.DefaultLawyerAgent, "Agent for a locally started defendant lawyer: openclaw or pi")
+	lawyerModel := fs.String("lawyer-model", localrun.DefaultLawyerModel, "Lawyer model")
+	lawyerThinking := fs.String("lawyer-thinking", localrun.DefaultLawyerThinking, "Lawyer thinking level")
+	lawyerAuth := fs.String("lawyer-auth", localrun.DefaultLawyerAuth, "Lawyer auth mode: auto, codex, or api-key")
+	lawyerSearch := fs.String("lawyer-search", localrun.DefaultLawyerSearch, "Lawyer web search: openai (hosted web_search), brave (Brave MCP server; needs BRAVE_API_KEY), or both")
+	codexAuth := fs.String("codex-auth", "", "Codex auth.json path. Default: $CODEX_HOME/auth.json or ~/.codex/auth.json")
 	mcpPublicBaseURL := fs.String("mcp-public-base-url", "", "Public MCP base URL for remote lawyers, for example http://aard-host.example:8001")
 	dockerCommand := fs.String("docker", localrun.DefaultDockerCommand, "Docker command")
 	podmanCommand := fs.String("podman", localrun.DefaultPodmanCommand, "Podman command")
 	openClawImage := fs.String("openclaw-image", "", "OpenClaw container image")
-	openClawModel := fs.String("openclaw-model", "", "OpenClaw model")
-	openClawThinking := fs.String("openclaw-thinking", "", "OpenClaw thinking setting")
 	openClawTimeoutSeconds := fs.Int("openclaw-timeout-seconds", 0, "OpenClaw agent timeout seconds")
-	openClawAuth := fs.String("openclaw-auth", "", "OpenClaw auth mode: auto, codex, or api-key")
-	openClawCodexAuth := fs.String("openclaw-codex-auth", "", "Codex auth.json path for OpenClaw")
 	openClawStartDelaySeconds := fs.Int("openclaw-lawyer-start-delay-seconds", -1, "Delay between plaintiff and defendant OpenClaw startup; 0 disables")
 	openClawNetwork := fs.String("openclaw-network", "", "Docker network for OpenClaw lawyer containers: host or empty")
 	piImage := fs.String("pi-image", "", "Pi container image")
@@ -92,7 +95,7 @@ func runLocal(ctx context.Context, args []string, stdout io.Writer, stderr io.Wr
 			*caseID = "arbd-" + example + "-" + now
 		}
 		if strings.TrimSpace(*outDir) == "" {
-			*outDir = filepath.Join("out", example+"-openclaw-pi-"+now)
+			*outDir = filepath.Join("out", example+"-"+*plaintiffLawyerAgent+"-"+*defendantLawyerAgent+"-"+now)
 		}
 	} else if strings.TrimSpace(*caseID) == "" {
 		*caseID = "arbd-" + now
@@ -131,15 +134,18 @@ func runLocal(ctx context.Context, args []string, stdout io.Writer, stderr io.Wr
 		RemoteLawyerSkillPath:      *remoteLawyerSkill,
 		CouncilInstructionsPath:    *councilInstructions,
 		AutoLawyers:                *autoLawyers,
+		PlaintiffLawyerAgent:       *plaintiffLawyerAgent,
+		DefendantLawyerAgent:       *defendantLawyerAgent,
+		LawyerModel:                *lawyerModel,
+		LawyerThinking:             *lawyerThinking,
+		LawyerAuth:                 *lawyerAuth,
+		LawyerSearch:               *lawyerSearch,
+		CodexAuthPath:              *codexAuth,
 		MCPPublicBaseURL:           *mcpPublicBaseURL,
 		DockerCommand:              *dockerCommand,
 		PodmanCommand:              *podmanCommand,
 		OpenClawImage:              *openClawImage,
-		OpenClawModel:              *openClawModel,
-		OpenClawThinking:           *openClawThinking,
 		OpenClawTimeoutSeconds:     *openClawTimeoutSeconds,
-		OpenClawAuth:               *openClawAuth,
-		OpenClawCodexAuthPath:      *openClawCodexAuth,
 		OpenClawStartDelaySeconds:  *openClawStartDelaySeconds,
 		OpenClawNetwork:            *openClawNetwork,
 		PiImage:                    *piImage,

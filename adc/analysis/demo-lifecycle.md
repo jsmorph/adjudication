@@ -2,7 +2,7 @@
 
 Mermaid source: [`demo-lifecycle.mmd`](demo-lifecycle.mmd).
 
-This diagram shows the end-to-end path for the standard example run.  The run starts from `situation.md` and its linked files, regenerates the key material and signature with `sign.sh`, drafts `complaint.md` with `adc complain`, and then runs either `adc case` for direct roles or `adc run` for local OpenClaw lawyers and Pi jurors.
+This diagram shows the end-to-end path for the standard example run.  The run starts from `situation.md` and its linked files, regenerates the key material and signature with `sign.sh`, drafts `complaint.md` with `adc complain`, and then runs either `adc case` for direct roles or `adc run` for local lawyers and Pi jurors.
 
 The middle of the diagram shows the runtime path inside `adc case`.  The runner stages the complaint attachments, generates the plaintiff and defense strategies, builds a scenario with `case_init` and no case-specific turns, and asks Lean to initialize the case state.  From there the run enters the `next_opportunity` loop.
 

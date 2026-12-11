@@ -4,7 +4,7 @@ Agent District Court (ADC) is an experimental civil-litigation runtime for AI le
 
 ADC starts from either a situation file, a complaint, or a scenario JSON file.  A situation file can be turned into a complaint with `adc complain`.  A complaint can be turned into a one-claim case packet and then run through pleadings, motions, discovery, trial, verdict, and judgment.
 
-The current external-agent path uses a case-owned HTTP Role API and a Streamable HTTP MCP adapter.  OpenClaw lawyers connect through MCP.  Pi jurors connect through MCP when `adc run` starts a fresh juror agent for an active juror opportunity from a JSONL request-spec pool.  If a deliberating juror agent fails, ADC removes that juror from the effective concurrence count and derives any verdict from the eligible jurors who remain.
+The current external-agent path uses a case-owned HTTP Role API and a Streamable HTTP MCP adapter.  Pi and OpenClaw lawyers connect through MCP.  Pi jurors connect through MCP when `adc run` starts a fresh juror agent for an active juror opportunity from a JSONL request-spec pool.  If a deliberating juror agent fails, ADC removes that juror from the effective concurrence count and derives any verdict from the eligible jurors who remain.
 
 Jury size and verdict threshold are case-policy settings.  `adc case`, `adc scenario`, and `adc run` accept `--juror-count`, `--unanimous-required`, and `--minimum-concurring`; the Clerk create API accepts `juror_count`, `unanimous_required`, and `minimum_concurring`.  When those values are omitted, ADC uses the scenario policy or the default six-person unanimous jury.
 
@@ -29,9 +29,9 @@ The manual documents commands and HTTP APIs.  The attested runbook documents the
 | Lean `4.36.0` and `lake` | Builds the Lean engine and proof tree. |
 | `make` | Runs build, test, proof, and example targets. |
 | Docker | Runs OpenClaw lawyer containers in `adc run`. |
-| Podman | Runs Pi juror containers in `adc run`. |
+| Podman | Runs Pi lawyer and juror containers in `adc run`. |
 | `OPENROUTER_API_KEY` | Required for Pi jurors selected from a request-spec pool. |
-| Codex `auth.json` or `OPENAI_API_KEY` | Required for OpenClaw lawyers.  Codex auth supports subscription-backed OpenClaw runs. |
+| Codex `auth.json` or `OPENAI_API_KEY` | Required for local lawyers.  Codex auth supports subscription-backed lawyer runs. |
 | Attested ADC `dev` host | See [Attested ADC Dev Host Requirements](docs/attested-dev-host.md) for the remote Docker, S3, IAM, secret, and verification requirements. |
 
 ## Build
@@ -72,15 +72,15 @@ Run the complaint with direct internal roles:
   --out-dir out/ex1-direct
 ```
 
-Run the complaint with local OpenClaw lawyers and Pi jurors:
+Run the complaint with local Pi lawyers and Pi jurors:
 
 ```bash
 export OPENROUTER_API_KEY=REPLACE_WITH_KEY
 .bin/adc run \
   --complaint examples/ex1/complaint.md \
-  --out-dir out/ex1-openclaw-pi \
-  --openclaw-auth codex \
-  --openclaw-codex-auth PATH/TO/auth.json
+  --out-dir out/ex1-pi \
+  --lawyer-auth codex \
+  --codex-auth PATH/TO/auth.json
 ```
 
 Run the Clerk service:
@@ -103,8 +103,8 @@ curl -sS -X POST http://127.0.0.1:19870/clerk/v1/cases \
     "case_id": "adc-ex1",
     "complaint_path": "examples/ex1/complaint.md",
     "out_dir": "out/adc-service/adc-ex1",
-    "openclaw_auth": "codex",
-    "openclaw_codex_auth_path": "PATH/TO/auth.json",
+    "lawyer_auth": "codex",
+    "codex_auth_path": "PATH/TO/auth.json",
     "juror_personas": "../common/data/personas/pool.jsonl"
   }'
 ```
@@ -115,7 +115,7 @@ curl -sS -X POST http://127.0.0.1:19870/clerk/v1/cases \
 | --- | --- |
 | `engine/` | Lean rule engine, proofs, and Lake project. |
 | `runtime/` | Go CLI, runtime, Role API, MCP adapter, local run code, and Clerk service. |
-| `agent-instructions/` | Templates passed to OpenClaw lawyers and Pi jurors. |
+| `agent-instructions/` | Templates passed to lawyers and Pi jurors. |
 | `etc/` | Court profile files. |
 | `examples/` | Example case source documents. |
 | `docs/` | Rules, practice guide, reference notes, proof notes, and procedure analysis. |

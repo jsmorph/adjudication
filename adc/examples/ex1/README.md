@@ -34,7 +34,7 @@ examples/ex1/sign.sh
 
 ## Direct Case Run
 
-Use `adc case` for a direct internal-role run.  This path runs the case process without starting local OpenClaw lawyer containers or Pi juror containers.  It is useful when the goal is to test intake, Lean procedure, storage, and report generation.
+Use `adc case` for a direct internal-role run.  This path runs the case process without starting local lawyer containers or Pi juror containers.  It is useful when the goal is to test intake, Lean procedure, storage, and report generation.
 
 ```bash
 .bin/adc case \
@@ -44,15 +44,15 @@ Use `adc case` for a direct internal-role run.  This path runs the case process 
 
 ## Full Local-Agent Run
 
-Use `adc run` for the current full local-agent path.  Plaintiff and defendant lawyers are OpenClaw containers by default.  Jurors are Pi processes started when they first receive an opportunity.
+Use `adc run` for the current full local-agent path.  Plaintiff and defendant lawyers are Pi containers by default, and `--plaintiff-lawyer-agent openclaw` or `--defendant-lawyer-agent openclaw` makes that side an OpenClaw container.  Jurors are Pi processes started when they first receive an opportunity.
 
 ```bash
 export OPENROUTER_API_KEY=REPLACE_WITH_KEY
 .bin/adc run \
   --complaint examples/ex1/complaint.md \
-  --out-dir out/ex1-openclaw-pi \
-  --openclaw-auth codex \
-  --openclaw-codex-auth PATH/TO/auth.json \
+  --out-dir out/ex1-pi \
+  --lawyer-auth codex \
+  --codex-auth PATH/TO/auth.json \
   --juror-personas ../common/data/personas/pool.jsonl
 ```
 
@@ -77,8 +77,8 @@ curl -sS -X POST http://127.0.0.1:19870/clerk/v1/cases \
     "case_id": "adc-ex1",
     "complaint_path": "examples/ex1/complaint.md",
     "out_dir": "out/adc-service/adc-ex1",
-    "openclaw_auth": "codex",
-    "openclaw_codex_auth_path": "PATH/TO/auth.json",
+    "lawyer_auth": "codex",
+    "codex_auth_path": "PATH/TO/auth.json",
     "juror_personas": "../common/data/personas/pool.jsonl"
   }'
 ```

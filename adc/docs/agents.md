@@ -2,20 +2,20 @@
 
 ADC external agents act through a case-owned HTTP Role API.  The case process owns Lean state, role-visible case views, current opportunities, deadlines, invalid-attempt counts, case-file access, and final results.  An agent receives the current opportunity, inspects the visible record through approved tools, and submits one proposed legal act or reports failure.
 
-MCP is an adapter over the Role API.  OpenClaw lawyers and Pi jurors use MCP because their native tool systems can call MCP tools directly.  The MCP adapter does not contain court logic; it forwards role-bound tool calls to `/roleapi/v1` and returns the case process response.
+MCP is an adapter over the Role API.  Pi and OpenClaw lawyers and Pi jurors use MCP because their native tool systems can call MCP tools directly.  The MCP adapter does not contain court logic; it forwards role-bound tool calls to `/roleapi/v1` and returns the case process response.
 
 ## Runtime Roles
 
 | Role | Current full-run placement |
 | --- | --- |
-| Plaintiff lawyer | External OpenClaw process through MCP. |
-| Defendant lawyer | External OpenClaw process through MCP. |
+| Plaintiff lawyer | External Pi or OpenClaw process through MCP. |
+| Defendant lawyer | External Pi or OpenClaw process through MCP. |
 | Juror | Fresh external Pi process through MCP for each juror opportunity. |
 | Judge | Internal direct-model role in the case process. |
 | Clerk | Internal direct-model role in the case process. |
 | Observer | Read-only Role API and MCP role for status and final results. |
 
-`adc run` starts the case process, starts MCP, starts OpenClaw lawyers according to `--auto-lawyers`, and starts a fresh Pi process for each juror opportunity.  A process that exits before completing its active opportunity causes a participant failure.  Lawyer failure fails the case, while juror failure follows the case process's juror dismissal or replacement rule.  A failed deliberating juror is removed from the effective concurrence threshold, and verdict derivation uses the eligible sworn jurors who remain.
+`adc run` starts the case process, starts MCP, starts lawyers according to `--auto-lawyers`, `--plaintiff-lawyer-agent`, and `--defendant-lawyer-agent`, and starts a fresh Pi process for each juror opportunity.  A process that exits before completing its active opportunity causes a participant failure.  Lawyer failure fails the case, while juror failure follows the case process's juror dismissal or replacement rule.  A failed deliberating juror is removed from the effective concurrence threshold, and verdict derivation uses the eligible sworn jurors who remain.
 
 ## Role API
 
@@ -55,7 +55,7 @@ Work notes are written to `work-notes.ndjson` in the output directory.  Each not
 
 ## Local And Remote Lawyers
 
-Local lawyers are OpenClaw containers started by `adc run`.  They receive an MCP server configuration, a role assignment, and the current instruction template.  They do not need access to the ADC output directory because case files and legal actions go through MCP.
+Local lawyers are Pi or OpenClaw containers started by `adc run`.  They receive an MCP server configuration, a role assignment, and the current instruction template.  They do not need access to the ADC output directory because case files and legal actions go through MCP.  `--lawyer-search` gives both agents OpenAI's hosted `web_search` tool (`openai`, the default), Brave's MCP server (`brave`), or both, as the [ADC manual](../manual.md) describes.
 
 Remote lawyers use the same MCP path.  Start `adc run` with `--auto-lawyers defendant` when the plaintiff is remote, or `--auto-lawyers plaintiff` when the defendant is remote.  The run writes an `openclaw-ROLE-lawyer-skill.md` file in the output directory for the missing role, and that file contains the MCP URL, token, case id, role id, and operating loop.
 

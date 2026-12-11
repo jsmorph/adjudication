@@ -299,8 +299,8 @@ case "$mode" in
         set -- /usr/local/bin/adc-entrypoint \
             run \
             --out-dir "$adc_out" \
-            --openclaw-auth codex \
-            --openclaw-codex-auth "$secrets_dir/auth.json" \
+            --lawyer-auth codex \
+            --codex-auth "$secrets_dir/auth.json" \
             --openclaw-network host \
             --docker docker \
             --podman docker \

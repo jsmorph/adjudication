@@ -53,15 +53,18 @@ type ClerkCreateRequest struct {
 	RemoteLawyerSkillPath      string                 `json:"remote_lawyer_skill,omitempty"`
 	CouncilInstructionsPath    string                 `json:"council_instructions,omitempty"`
 	AutoLawyers                string                 `json:"auto_lawyers,omitempty"`
+	PlaintiffLawyerAgent       string                 `json:"plaintiff_lawyer_agent,omitempty"`
+	DefendantLawyerAgent       string                 `json:"defendant_lawyer_agent,omitempty"`
+	LawyerModel                string                 `json:"lawyer_model,omitempty"`
+	LawyerThinking             string                 `json:"lawyer_thinking,omitempty"`
+	LawyerAuth                 string                 `json:"lawyer_auth,omitempty"`
+	LawyerSearch               string                 `json:"lawyer_search,omitempty"`
+	CodexAuthPath              string                 `json:"codex_auth_path,omitempty"`
 	MCPPublicBaseURL           string                 `json:"mcp_public_base_url,omitempty"`
 	DockerCommand              string                 `json:"docker_command,omitempty"`
 	PodmanCommand              string                 `json:"podman_command,omitempty"`
 	OpenClawImage              string                 `json:"openclaw_image,omitempty"`
-	OpenClawModel              string                 `json:"openclaw_model,omitempty"`
-	OpenClawThinking           string                 `json:"openclaw_thinking,omitempty"`
 	OpenClawTimeoutSeconds     int                    `json:"openclaw_timeout_seconds,omitempty"`
-	OpenClawAuth               string                 `json:"openclaw_auth,omitempty"`
-	OpenClawCodexAuthPath      string                 `json:"openclaw_codex_auth_path,omitempty"`
 	OpenClawStartDelaySeconds  *int                   `json:"openclaw_lawyer_start_delay_seconds,omitempty"`
 	PiImage                    string                 `json:"pi_image,omitempty"`
 	PiMCPAdapter               string                 `json:"pi_mcp_adapter,omitempty"`
@@ -334,15 +337,18 @@ func (s *Server) clerkRunArgs(req ClerkCreateRequest, caseID string, runID strin
 	addString("--remote-lawyer-skill", req.RemoteLawyerSkillPath)
 	addString("--council-instructions", req.CouncilInstructionsPath)
 	addString("--auto-lawyers", req.AutoLawyers)
+	addString("--plaintiff-lawyer-agent", req.PlaintiffLawyerAgent)
+	addString("--defendant-lawyer-agent", req.DefendantLawyerAgent)
+	addString("--lawyer-model", req.LawyerModel)
+	addString("--lawyer-thinking", req.LawyerThinking)
+	addString("--lawyer-auth", req.LawyerAuth)
+	addString("--lawyer-search", req.LawyerSearch)
+	addString("--codex-auth", req.CodexAuthPath)
 	addString("--mcp-public-base-url", req.MCPPublicBaseURL)
 	addString("--docker", req.DockerCommand)
 	addString("--podman", req.PodmanCommand)
 	addString("--openclaw-image", req.OpenClawImage)
-	addString("--openclaw-model", req.OpenClawModel)
-	addString("--openclaw-thinking", req.OpenClawThinking)
 	addInt("--openclaw-timeout-seconds", req.OpenClawTimeoutSeconds)
-	addString("--openclaw-auth", req.OpenClawAuth)
-	addString("--openclaw-codex-auth", req.OpenClawCodexAuthPath)
 	if req.OpenClawStartDelaySeconds != nil {
 		args = append(args, "--openclaw-lawyer-start-delay-seconds", fmt.Sprintf("%d", *req.OpenClawStartDelaySeconds))
 	}

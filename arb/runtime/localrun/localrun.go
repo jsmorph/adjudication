@@ -23,19 +23,21 @@ import (
 
 	"adjudication/arb/runtime/mcp"
 	"adjudication/arb/runtime/proceeding"
+	"adjudication/common/codexauth"
+	"adjudication/common/lawyersearch"
 	"adjudication/common/modelrequest"
 )
 
 const (
-	defaultOpenClawImage          = "ghcr.io/openclaw/openclaw:latest"
-	defaultOpenClawModel          = "gpt-5.5"
-	defaultOpenClawThinking       = "low"
+	defaultOpenClawImage          = "agentcourt-openclaw"
 	defaultOpenClawTimeoutSeconds = 3600
-	defaultOpenClawAuth           = "auto"
 	defaultOpenClawStartDelay     = 15
 	defaultPiImage                = "agentcourt-pi-sandbox"
 	defaultPiMCPAdapter           = "/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter"
 	defaultPiMCPServer            = "aar"
+	piContainerHome               = "/home/user"
+	openClawLawyerProcessPrefix   = "openclaw-"
+	piLawyerProcessPrefix         = "pi-lawyer-"
 	defaultCaseAPIStartupWait     = 10 * time.Minute
 	defaultMCPStartupWait         = 30 * time.Second
 	defaultCouncilRosterWait      = 2 * time.Minute
@@ -45,6 +47,10 @@ const (
 	councilFailureAgentExited     = "agent_exited"
 	councilFailureOutputLimit     = "agent_output_limit_exceeded"
 	openClawCodexContainerHome    = "/aar-codex"
+	openClawTrajectoryWorkspace   = "/aar-trajectory"
+	openClawTrajectoryExportWait  = 2 * time.Minute
+	piMCPOutputMaxBytes           = 128 * 1024
+	piCouncilMaxOutputTokens      = 16384
 	agentStopWait                 = 30 * time.Second
 )
 
@@ -55,10 +61,17 @@ const (
 	DefaultAutoLawyers              = "both"
 	DefaultDockerCommand            = "docker"
 	DefaultPodmanCommand            = "podman"
+	LawyerAgentOpenClaw             = "openclaw"
+	LawyerAgentPi                   = "pi"
+	DefaultLawyerAgent              = LawyerAgentPi
+	DefaultLawyerModel              = "gpt-6.2-sol"
+	DefaultLawyerThinking           = "medium"
+	DefaultLawyerAuth               = "auto"
+	DefaultLawyerSearch             = lawyersearch.Default
 )
 
 func DefaultLawyerInstructionsPath() string {
-	return filepath.Join("agent-instructions", "openclaw-lawyer.md.tmpl")
+	return filepath.Join("agent-instructions", "lawyer.md.tmpl")
 }
 
 func DefaultRemoteLawyerSkillPath() string {
@@ -97,15 +110,18 @@ type Options struct {
 	RemoteLawyerSkillPath      string
 	CouncilInstructionsPath    string
 	AutoLawyers                string
+	PlaintiffLawyerAgent       string
+	DefendantLawyerAgent       string
+	LawyerModel                string
+	LawyerThinking             string
+	LawyerAuth                 string
+	LawyerSearch               string
+	CodexAuthPath              string
 	MCPPublicBaseURL           string
 	DockerCommand              string
 	PodmanCommand              string
 	OpenClawImage              string
-	OpenClawModel              string
-	OpenClawThinking           string
 	OpenClawTimeoutSeconds     int
-	OpenClawAuth               string
-	OpenClawCodexAuthPath      string
 	OpenClawStartDelaySeconds  int
 	OpenClawNetwork            string
 	PiImage                    string
@@ -117,12 +133,14 @@ type Options struct {
 }
 
 type instructionData struct {
-	CaseID    string
-	RoleID    string
-	MemberID  string
-	MCPServer string
-	MCPURL    string
-	MCPJSON   string
+	CaseID          string
+	RoleID          string
+	MemberID        string
+	MCPServer       string
+	MCPURL          string
+	MCPJSON         string
+	WorkDir         string
+	MaxOutputTokens int64
 }
 
 type processRecord struct {
@@ -234,7 +252,7 @@ type runState struct {
 	mcpBase       string
 	mcpPublicBase string
 	token         string
-	openClawAuth  openClawAuthConfig
+	lawyerAuth    lawyerAuthConfig
 	processes     []*processRecord
 	secretFiles   []string
 	secretDirs    []string
@@ -244,9 +262,10 @@ type runState struct {
 	mu sync.Mutex
 }
 
-type openClawAuthConfig struct {
+type lawyerAuthConfig struct {
 	Mode          string
 	CodexAuthPath string
+	Codex         codexauth.Credential
 }
 
 func Run(ctx context.Context, opts Options) (result proceeding.Result, err error) {
@@ -257,7 +276,7 @@ func Run(ctx context.Context, opts Options) (result proceeding.Result, err error
 	if err := validateOptions(opts); err != nil {
 		return proceeding.Result{}, err
 	}
-	openClawAuth, err := resolveOpenClawAuth(opts)
+	lawyerAuth, err := resolveLawyerAuth(opts, time.Now())
 	if err != nil {
 		return proceeding.Result{}, err
 	}
@@ -268,7 +287,7 @@ func Run(ctx context.Context, opts Options) (result proceeding.Result, err error
 		opts:          opts,
 		logDir:        filepath.Join(opts.OutputDir, "logs"),
 		token:         strings.TrimSpace(opts.MCPBearerToken),
-		openClawAuth:  openClawAuth,
+		lawyerAuth:    lawyerAuth,
 		councilStarts: map[string]bool{},
 		agentErrs:     make(chan error, 32),
 	}
@@ -370,25 +389,9 @@ func Run(ctx context.Context, opts Options) (result proceeding.Result, err error
 			return proceeding.Result{}, err
 		}
 	}
-	startedPlaintiff := false
-	if autoLawyerEnabled(opts.AutoLawyers, "plaintiff") {
-		if err := state.startOpenClawLawyer(runCtx, "plaintiff", mcpPort); err != nil {
-			cancel()
-			return proceeding.Result{}, err
-		}
-		startedPlaintiff = true
-	}
-	if autoLawyerEnabled(opts.AutoLawyers, "defendant") {
-		if startedPlaintiff {
-			if err := state.waitOpenClawStartDelay(runCtx); err != nil {
-				cancel()
-				return proceeding.Result{}, err
-			}
-		}
-		if err := state.startOpenClawLawyer(runCtx, "defendant", mcpPort); err != nil {
-			cancel()
-			return proceeding.Result{}, err
-		}
+	if err := state.startLawyers(runCtx, mcpPort); err != nil {
+		cancel()
+		return proceeding.Result{}, err
 	}
 	roster, err := state.waitForCouncilRoster(runCtx, caseDone, mcpDone)
 	if err != nil {
@@ -479,23 +482,32 @@ func applyDefaults(opts Options) Options {
 	if strings.TrimSpace(opts.OpenClawImage) == "" {
 		opts.OpenClawImage = defaultOpenClawImage
 	}
-	if strings.TrimSpace(opts.OpenClawModel) == "" {
-		opts.OpenClawModel = defaultOpenClawModel
+	opts.PlaintiffLawyerAgent = strings.ToLower(strings.TrimSpace(opts.PlaintiffLawyerAgent))
+	if opts.PlaintiffLawyerAgent == "" {
+		opts.PlaintiffLawyerAgent = DefaultLawyerAgent
 	}
-	if strings.TrimSpace(opts.OpenClawThinking) == "" {
-		opts.OpenClawThinking = defaultOpenClawThinking
+	opts.DefendantLawyerAgent = strings.ToLower(strings.TrimSpace(opts.DefendantLawyerAgent))
+	if opts.DefendantLawyerAgent == "" {
+		opts.DefendantLawyerAgent = DefaultLawyerAgent
+	}
+	if strings.TrimSpace(opts.LawyerModel) == "" {
+		opts.LawyerModel = DefaultLawyerModel
+	}
+	if strings.TrimSpace(opts.LawyerThinking) == "" {
+		opts.LawyerThinking = DefaultLawyerThinking
 	}
 	if opts.OpenClawTimeoutSeconds <= 0 {
 		opts.OpenClawTimeoutSeconds = defaultOpenClawTimeoutSeconds
 	}
-	if strings.TrimSpace(opts.OpenClawAuth) == "" {
-		opts.OpenClawAuth = defaultOpenClawAuth
+	if strings.TrimSpace(opts.LawyerAuth) == "" {
+		opts.LawyerAuth = DefaultLawyerAuth
 	}
+	opts.LawyerSearch = lawyersearch.Normalize(opts.LawyerSearch)
 	if opts.OpenClawStartDelaySeconds < 0 {
 		opts.OpenClawStartDelaySeconds = defaultOpenClawStartDelay
 	}
-	if strings.TrimSpace(opts.OpenClawCodexAuthPath) == "" {
-		opts.OpenClawCodexAuthPath = defaultCodexAuthPath()
+	if strings.TrimSpace(opts.CodexAuthPath) == "" {
+		opts.CodexAuthPath = codexauth.DefaultPath()
 	}
 	if opts.CouncilTimeoutSeconds <= 0 {
 		opts.CouncilTimeoutSeconds = DefaultRunCouncilTimeoutSeconds
@@ -557,6 +569,14 @@ func validateOptions(opts Options) error {
 	if _, err := autoLawyerRoles(opts.AutoLawyers); err != nil {
 		return err
 	}
+	for _, agent := range []string{opts.PlaintiffLawyerAgent, opts.DefendantLawyerAgent} {
+		if agent != LawyerAgentOpenClaw && agent != LawyerAgentPi {
+			return fmt.Errorf("invalid lawyer agent %q; expected openclaw or pi", agent)
+		}
+	}
+	if err := lawyersearch.Validate(opts.LawyerSearch); err != nil {
+		return err
+	}
 	if opts.CouncilOutputLimitBytes < 0 {
 		return fmt.Errorf("council output limit bytes must be non-negative")
 	}
@@ -607,65 +627,57 @@ func manualLawyerRoles(mode string) []string {
 	return manual
 }
 
-func defaultCodexAuthPath() string {
-	if codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); codexHome != "" {
-		return filepath.Join(codexHome, "auth.json")
+func lawyerAgent(opts Options, role string) string {
+	if role == "plaintiff" {
+		return opts.PlaintiffLawyerAgent
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return filepath.Join(".codex", "auth.json")
-	}
-	return filepath.Join(home, ".codex", "auth.json")
+	return opts.DefendantLawyerAgent
 }
 
-func resolveOpenClawAuth(opts Options) (openClawAuthConfig, error) {
-	mode := strings.ToLower(strings.TrimSpace(opts.OpenClawAuth))
-	if mode == "" {
-		mode = defaultOpenClawAuth
+func localPiLawyer(opts Options) bool {
+	for _, role := range []string{"plaintiff", "defendant"} {
+		if autoLawyerEnabled(opts.AutoLawyers, role) && lawyerAgent(opts, role) == LawyerAgentPi {
+			return true
+		}
 	}
+	return false
+}
+
+func resolveLawyerAuth(opts Options, now time.Time) (lawyerAuthConfig, error) {
+	mode := strings.ToLower(strings.TrimSpace(opts.LawyerAuth))
+	path := expandUserPath(strings.TrimSpace(opts.CodexAuthPath))
+	var auth lawyerAuthConfig
 	switch mode {
 	case "auto":
-		path, err := validateCodexAuthPath(opts.OpenClawCodexAuthPath)
-		if err == nil {
-			return openClawAuthConfig{Mode: "codex", CodexAuthPath: path}, nil
+		cred, err := codexauth.Load(path)
+		switch {
+		case err == nil:
+			auth = lawyerAuthConfig{Mode: "codex", CodexAuthPath: path, Codex: cred}
+		case strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "":
+			auth = lawyerAuthConfig{Mode: "api-key"}
+		default:
+			return lawyerAuthConfig{}, fmt.Errorf("lawyer auth requires a Codex auth file with a ChatGPT access token or OPENAI_API_KEY: %w", err)
 		}
-		if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" {
-			return openClawAuthConfig{Mode: "api-key"}, nil
-		}
-		return openClawAuthConfig{}, fmt.Errorf("OpenClaw auth requires a readable Codex auth file at %s or OPENAI_API_KEY", opts.OpenClawCodexAuthPath)
 	case "codex":
-		path, err := validateCodexAuthPath(opts.OpenClawCodexAuthPath)
+		cred, err := codexauth.Load(path)
 		if err != nil {
-			return openClawAuthConfig{}, err
+			return lawyerAuthConfig{}, err
 		}
-		return openClawAuthConfig{Mode: "codex", CodexAuthPath: path}, nil
+		auth = lawyerAuthConfig{Mode: "codex", CodexAuthPath: path, Codex: cred}
 	case "api-key":
 		if strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) == "" {
-			return openClawAuthConfig{}, fmt.Errorf("OPENAI_API_KEY is required when --openclaw-auth=api-key")
+			return lawyerAuthConfig{}, fmt.Errorf("OPENAI_API_KEY is required when --lawyer-auth=api-key")
 		}
-		return openClawAuthConfig{Mode: "api-key"}, nil
+		auth = lawyerAuthConfig{Mode: "api-key"}
 	default:
-		return openClawAuthConfig{}, fmt.Errorf("invalid OpenClaw auth mode %q; expected auto, codex, or api-key", mode)
+		return lawyerAuthConfig{}, fmt.Errorf("invalid lawyer auth mode %q; expected auto, codex, or api-key", mode)
 	}
-}
-
-func validateCodexAuthPath(path string) (string, error) {
-	path = expandUserPath(strings.TrimSpace(path))
-	if path == "" {
-		return "", fmt.Errorf("Codex auth path is required")
+	if auth.Mode == "codex" && localPiLawyer(opts) {
+		if err := auth.Codex.CheckLifetime(now, codexauth.MinimumLifetime); err != nil {
+			return lawyerAuthConfig{}, err
+		}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("read Codex auth file %s: %w", path, err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return "", fmt.Errorf("decode Codex auth file %s: %w", path, err)
-	}
-	if len(decoded) == 0 {
-		return "", fmt.Errorf("Codex auth file %s is empty", path)
-	}
-	return path, nil
+	return auth, nil
 }
 
 func expandUserPath(path string) string {
@@ -827,6 +839,32 @@ func (s *runState) waitForMCP(ctx context.Context, caseDone <-chan caseOutcome, 
 	}
 }
 
+func (s *runState) startLawyers(ctx context.Context, mcpPort string) error {
+	startedOpenClaw := false
+	for _, role := range []string{"plaintiff", "defendant"} {
+		if !autoLawyerEnabled(s.opts.AutoLawyers, role) {
+			continue
+		}
+		switch lawyerAgent(s.opts, role) {
+		case LawyerAgentOpenClaw:
+			if startedOpenClaw {
+				if err := s.waitOpenClawStartDelay(ctx); err != nil {
+					return err
+				}
+			}
+			if err := s.startOpenClawLawyer(ctx, role, mcpPort); err != nil {
+				return err
+			}
+			startedOpenClaw = true
+		case LawyerAgentPi:
+			if err := s.startPiLawyer(ctx, role, mcpPort); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *runState) startOpenClawLawyer(ctx context.Context, role string, mcpPort string) error {
 	server := "aar-" + s.opts.CaseID + "-" + role
 	mcpURL := appendMCPAssignment("http://"+net.JoinHostPort(s.opts.DockerMCPHost, mcpPort), s.opts.CaseID, "role_id", role)
@@ -835,6 +873,7 @@ func (s *runState) startOpenClawLawyer(ctx context.Context, role string, mcpPort
 		RoleID:    role,
 		MCPServer: server,
 		MCPURL:    mcpURL,
+		WorkDir:   openClawCodexContainerHome,
 	})
 	if err != nil {
 		return err
@@ -852,23 +891,36 @@ func (s *runState) startOpenClawLawyer(ctx context.Context, role string, mcpPort
 	if err != nil {
 		return err
 	}
-	configPrefix, err := openClawConfigPatchCommand(effectiveLawyerTurnTimeoutSeconds(s.opts))
+	configPrefix, err := openClawConfigCommand(s.opts.LawyerSearch)
+	if err != nil {
+		return err
+	}
+	trajectoryDir, err := s.openClawTrajectoryDir(role)
 	if err != nil {
 		return err
 	}
 	args := openClawDockerRunArgs(s.opts, name)
 	args = append(args, authArgs...)
+	args = append(args, "-v", trajectoryDir+":"+openClawTrajectoryWorkspace+"/.openclaw/trajectory-exports:rw")
+	if lawyersearch.UsesBrave(s.opts.LawyerSearch) {
+		braveJSON, err := lawyersearch.OpenClawServerJSON()
+		if err != nil {
+			return err
+		}
+		args = append(args, "-e", lawyersearch.APIKeyEnv, "-e", "AAR_BRAVE_MCP_JSON="+braveJSON)
+	}
 	args = append(args,
 		"-e", "AAR_MCP_NAME="+server,
 		"-e", "AAR_MCP_JSON="+string(mcpJSON),
-		"-e", "AAR_SESSION_KEY=agent:aar:"+s.opts.CaseID+":"+role,
+		"-e", "AAR_SESSION_KEY=agent:main:"+s.opts.CaseID+":"+role,
+		"-e", "AAR_TRAJECTORY_WORKSPACE="+openClawTrajectoryWorkspace,
 		"-e", "AAR_ASSIGNMENT="+instructions,
 		"-e", "AAR_PRINCIPAL="+role,
 		s.opts.OpenClawImage,
 		"sh", "-lc",
-		openClawAgentCommand(commandPrefix, configPrefix, s.opts.OpenClawModel, s.opts.OpenClawThinking, s.opts.OpenClawTimeoutSeconds),
+		openClawAgentCommand(commandPrefix, configPrefix, s.opts.LawyerModel, s.opts.LawyerThinking, s.opts.OpenClawTimeoutSeconds),
 	)
-	proc, err := s.startProcess(ctx, "openclaw-"+role, "docker", s.opts.DockerCommand, args, name, nil)
+	proc, err := s.startProcess(ctx, openClawLawyerProcessPrefix+role, "docker", s.opts.DockerCommand, args, name, nil)
 	if err != nil {
 		return err
 	}
@@ -887,6 +939,77 @@ func openClawDockerRunArgs(opts Options, name string) []string {
 		args = append(args, "--add-host=host.docker.internal:host-gateway")
 	}
 	return args
+}
+
+func (s *runState) startPiLawyer(ctx context.Context, role string, mcpPort string) error {
+	server := defaultPiMCPServer
+	mcpURL := appendMCPAssignment("http://"+net.JoinHostPort(s.opts.PodmanMCPHost, mcpPort), s.opts.CaseID, "role_id", role)
+	instructions, err := renderInstructions(s.opts.LawyerInstructionsPath, instructionData{
+		CaseID:    s.opts.CaseID,
+		RoleID:    role,
+		MCPServer: server,
+		MCPURL:    mcpURL,
+		WorkDir:   piContainerHome,
+	})
+	if err != nil {
+		return err
+	}
+	processName := piLawyerProcessPrefix + role
+	home, err := outputSubdir(s.opts.OutputDir, processName)
+	if err != nil {
+		return fmt.Errorf("resolve Pi lawyer home path: %w", err)
+	}
+	settingsDir := filepath.Join(home, ".pi", "agent")
+	if err := os.MkdirAll(settingsDir, 0o755); err != nil {
+		return fmt.Errorf("create Pi lawyer settings dir: %w", err)
+	}
+	provider := "openai-codex"
+	var env []string
+	switch s.lawyerAuth.Mode {
+	case "codex":
+		raw, err := s.lawyerAuth.Codex.PiAuthJSON()
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(settingsDir, "auth.json")
+		s.trackSecretFile(path)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			return fmt.Errorf("write Pi lawyer auth file: %w", err)
+		}
+	case "api-key":
+		provider = "openai"
+		env = []string{"OPENAI_API_KEY"}
+	default:
+		return fmt.Errorf("unsupported lawyer auth mode %q", s.lawyerAuth.Mode)
+	}
+	if err := writePiSettings(settingsDir, provider, s.opts.LawyerModel); err != nil {
+		return err
+	}
+	brave := lawyersearch.UsesBrave(s.opts.LawyerSearch)
+	if err := s.writePiMCPConfig(settingsDir, server, mcpURL, true, brave); err != nil {
+		return err
+	}
+	if brave {
+		env = append(env, lawyersearch.APIKeyEnv)
+	}
+	agentArgs := []string{
+		"--provider", provider,
+		"--model", s.opts.LawyerModel,
+		"--thinking", s.opts.LawyerThinking,
+	}
+	if lawyersearch.UsesOpenAI(s.opts.LawyerSearch) {
+		agentArgs = append(agentArgs, "-e", lawyersearch.PiExtension)
+	}
+	name := containerName("aar-" + s.opts.CaseID + "-" + role)
+	args := piRunArgs(s.opts, name, home, env, agentArgs, instructions)
+	proc, err := s.startProcess(ctx, processName, "podman", s.opts.PodmanCommand, args, name, nil)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.processes = append(s.processes, proc)
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *runState) writeRemoteLawyerSkill(role string) error {
@@ -928,31 +1051,30 @@ func effectiveLawyerTurnTimeoutSeconds(opts Options) int {
 	return DefaultRunLawyerTimeoutSeconds
 }
 
-func openClawConfigPatchCommand(lawyerTimeoutSeconds int) (string, error) {
-	if lawyerTimeoutSeconds <= 0 {
-		return "", fmt.Errorf("lawyer timeout must be positive")
-	}
-	timeoutMS := lawyerTimeoutSeconds * 1000
+// openClawConfigCommand returns the shell commands that configure OpenClaw
+// before the agent starts.  Without OpenAI search, the patch turns off
+// OpenClaw's hosted web search.  With Brave search, the commands add Brave's
+// MCP server from AAR_BRAVE_MCP_JSON.
+func openClawConfigCommand(search string) (string, error) {
 	patch := map[string]any{
 		"plugins": map[string]any{
 			"entries": map[string]any{
-				"codex": map[string]any{
-					"enabled": true,
-					"config": map[string]any{
-						"appServer": map[string]any{
-							"turnCompletionIdleTimeoutMs":                 timeoutMS,
-							"postToolRawAssistantCompletionIdleTimeoutMs": timeoutMS,
-						},
-					},
-				},
+				"codex": map[string]any{"enabled": true},
 			},
 		},
+	}
+	if !lawyersearch.UsesOpenAI(search) {
+		patch["tools"] = map[string]any{"web": map[string]any{"search": map[string]any{"enabled": false}}}
 	}
 	raw, err := json.Marshal(patch)
 	if err != nil {
 		return "", fmt.Errorf("marshal OpenClaw config patch: %w", err)
 	}
-	return fmt.Sprintf("cat > /tmp/aar-openclaw-config.json <<'JSON'\n%s\nJSON\nopenclaw config patch --file /tmp/aar-openclaw-config.json\n", raw), nil
+	cmd := fmt.Sprintf("cat > /tmp/aar-openclaw-config.json <<'JSON'\n%s\nJSON\nopenclaw config patch --file /tmp/aar-openclaw-config.json\n", raw)
+	if lawyersearch.UsesBrave(search) {
+		cmd += fmt.Sprintf("openclaw mcp set %s \"$AAR_BRAVE_MCP_JSON\"\n", lawyersearch.BraveServer)
+	}
+	return cmd, nil
 }
 
 func openClawAgentCommand(commandPrefix string, configPrefix string, model string, thinking string, timeoutSeconds int) string {
@@ -971,13 +1093,14 @@ if [ "$aar_openclaw_agent_attempts" -lt 1 ]; then
 fi
 aar_openclaw_agent_attempt=1
 while :; do
-    aar_openclaw_err="/tmp/aar-openclaw-agent-$aar_openclaw_agent_attempt.stderr"
-    if openclaw agent --local --model %q --thinking %q --timeout %d --session-key "$AAR_SESSION_KEY" --message "$AAR_ASSIGNMENT" --json 2>"$aar_openclaw_err"; then
-        cat "$aar_openclaw_err" >&2
+    aar_openclaw_err="${TMPDIR:-/tmp}/aar-openclaw-agent-$aar_openclaw_agent_attempt.stderr"
+    aar_openclaw_status=0
+    openclaw agent --local --model %q --thinking %q --timeout %d --session-key "$AAR_SESSION_KEY" --message "$AAR_ASSIGNMENT" --json 2>"$aar_openclaw_err" || aar_openclaw_status=$?
+    cat "$aar_openclaw_err" >&2
+    openclaw sessions export-trajectory --session-key "$AAR_SESSION_KEY" --workspace "$AAR_TRAJECTORY_WORKSPACE" --output "attempt-$aar_openclaw_agent_attempt" >/dev/null
+    if [ "$aar_openclaw_status" -eq 0 ]; then
         exit 0
     fi
-    aar_openclaw_status=$?
-    cat "$aar_openclaw_err" >&2
     if [ "$aar_openclaw_agent_attempt" -ge "$aar_openclaw_agent_attempts" ]; then
         exit "$aar_openclaw_status"
     fi
@@ -1009,7 +1132,7 @@ func (s *runState) waitOpenClawStartDelay(ctx context.Context) error {
 }
 
 func (s *runState) openClawAuthArgs(role string) ([]string, string, error) {
-	switch s.openClawAuth.Mode {
+	switch s.lawyerAuth.Mode {
 	case "api-key":
 		return []string{"-e", "OPENAI_API_KEY"}, "", nil
 	case "codex":
@@ -1023,7 +1146,7 @@ func (s *runState) openClawAuthArgs(role string) ([]string, string, error) {
 		}
 		return args, openClawCodexAuthCommand(), nil
 	default:
-		return nil, "", fmt.Errorf("unsupported OpenClaw auth mode %q", s.openClawAuth.Mode)
+		return nil, "", fmt.Errorf("unsupported lawyer auth mode %q", s.lawyerAuth.Mode)
 	}
 }
 
@@ -1033,6 +1156,40 @@ codex_token="$(node -e 'const fs=require("fs"); const home=process.env.CODEX_HOM
 printf '%s\n' "$codex_token" | openclaw models auth paste-token --provider openai --profile-id openai:codex >/dev/null
 unset codex_token
 `
+}
+
+// openClawTrajectoryDir creates the host directory for a lawyer's OpenClaw
+// trajectory exports.  The container mounts it at
+// <workspace>/.openclaw/trajectory-exports, where OpenClaw writes each export.
+func (s *runState) openClawTrajectoryDir(role string) (string, error) {
+	dir, err := outputSubdir(s.opts.OutputDir, filepath.Join("logs", openClawLawyerProcessPrefix+role+"-trajectory"))
+	if err != nil {
+		return "", fmt.Errorf("resolve OpenClaw trajectory path: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return "", fmt.Errorf("create OpenClaw trajectory directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		return "", fmt.Errorf("chmod OpenClaw trajectory directory: %w", err)
+	}
+	return dir, nil
+}
+
+// exportOpenClawTrajectory exports a running OpenClaw lawyer's session before
+// the runner removes its container.
+func exportOpenClawTrajectory(proc *processRecord) error {
+	ctx, cancel := context.WithTimeout(context.Background(), openClawTrajectoryExportWait)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, proc.stopCommand, "exec", proc.stopName, "sh", "-c",
+		`openclaw sessions export-trajectory --session-key "$AAR_SESSION_KEY" --workspace "$AAR_TRAJECTORY_WORKSPACE" --output stop >/dev/null`).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	message := strings.TrimSpace(string(out))
+	if containerNotRunningOutput(message) {
+		return nil
+	}
+	return fmt.Errorf("export OpenClaw trajectory from %s: %w: %s", proc.stopName, err, message)
 }
 
 func (s *runState) stageOpenClawCodexAuth(role string) (string, error) {
@@ -1046,9 +1203,9 @@ func (s *runState) stageOpenClawCodexAuth(role string) (string, error) {
 	if err := os.Chmod(home, 0o777); err != nil {
 		return "", fmt.Errorf("chmod OpenClaw Codex home: %w", err)
 	}
-	raw, err := os.ReadFile(s.openClawAuth.CodexAuthPath)
+	raw, err := os.ReadFile(s.lawyerAuth.CodexAuthPath)
 	if err != nil {
-		return "", fmt.Errorf("read Codex auth file %s: %w", s.openClawAuth.CodexAuthPath, err)
+		return "", fmt.Errorf("read Codex auth file %s: %w", s.lawyerAuth.CodexAuthPath, err)
 	}
 	target := filepath.Join(home, "auth.json")
 	tmp := target + ".tmp"
@@ -1229,22 +1386,27 @@ func (s *runState) lawyerStatus(ctx context.Context, roleID string) (lawyerStatu
 	return status, nil
 }
 
-func (s *runState) handleOpenClawLawyerExit(ctx context.Context, name string) error {
-	roleID := strings.TrimPrefix(name, "openclaw-")
-	if roleID == name || strings.TrimSpace(roleID) == "" {
-		return fmt.Errorf("docker process %s exited before case completion", name)
+func lawyerProcessRole(name string) (string, bool) {
+	for _, prefix := range []string{openClawLawyerProcessPrefix, piLawyerProcessPrefix} {
+		if role, ok := strings.CutPrefix(name, prefix); ok && strings.TrimSpace(role) != "" {
+			return role, true
+		}
 	}
+	return "", false
+}
+
+func (s *runState) handleLawyerExit(ctx context.Context, kind string, name string, roleID string) error {
 	status, err := s.lawyerStatus(ctx, roleID)
 	if err != nil {
 		return fmt.Errorf("check lawyer status after %s exit: %w", name, err)
 	}
-	if openClawLawyerExitAllowed(status) {
+	if lawyerExitAllowed(status) {
 		return nil
 	}
-	return fmt.Errorf("docker process %s exited before case completion", name)
+	return fmt.Errorf("%s process %s exited before case completion", kind, name)
 }
 
-func openClawLawyerExitAllowed(status lawyerStatusResponse) bool {
+func lawyerExitAllowed(status lawyerStatusResponse) bool {
 	switch strings.TrimSpace(status.Status) {
 	case "done", "failed":
 		return true
@@ -1272,15 +1434,6 @@ func (s *runState) startPiCouncil(ctx context.Context, entry councilRosterEntry,
 	}
 	server := defaultPiMCPServer
 	mcpURL := appendMCPAssignment("http://"+net.JoinHostPort(s.opts.PodmanMCPHost, mcpPort), s.opts.CaseID, "member_id", entry.MemberID)
-	instructions, err := renderInstructions(s.opts.CouncilInstructionsPath, instructionData{
-		CaseID:    s.opts.CaseID,
-		MemberID:  entry.MemberID,
-		MCPServer: server,
-		MCPURL:    mcpURL,
-	})
-	if err != nil {
-		return err
-	}
 	home, err := outputSubdir(s.opts.OutputDir, "pi-"+entry.MemberID)
 	if err != nil {
 		return fmt.Errorf("resolve Pi home path: %w", err)
@@ -1288,14 +1441,26 @@ func (s *runState) startPiCouncil(ctx context.Context, entry councilRosterEntry,
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		return fmt.Errorf("create Pi home: %w", err)
 	}
-	model, err := writePiConfig(home, entry, server, mcpURL, s.token)
+	model, maxOutputTokens, err := writePiConfig(home, entry)
 	if err != nil {
 		return err
 	}
-	s.trackSecretFile(filepath.Join(home, ".mcp.json"))
+	instructions, err := renderInstructions(s.opts.CouncilInstructionsPath, instructionData{
+		CaseID:          s.opts.CaseID,
+		MemberID:        entry.MemberID,
+		MCPServer:       server,
+		MCPURL:          mcpURL,
+		MaxOutputTokens: maxOutputTokens,
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.writePiMCPConfig(filepath.Join(home, ".pi", "agent"), server, mcpURL, false, false); err != nil {
+		return err
+	}
 	s.trackSecretFile(filepath.Join(home, ".pi", "agent", "auth.json"))
 	name := piContainerName(s.opts.CaseID, entry.MemberID)
-	args := piRunArgs(s.opts, name, home, model, instructions)
+	args := piRunArgs(s.opts, name, home, []string{"OPENROUTER_API_KEY"}, []string{"--provider", "openrouter", "--model", model}, instructions)
 	proc, err := s.startProcess(ctx, "pi-"+entry.MemberID, "podman", s.opts.PodmanCommand, args, name, &councilProcessTarget{
 		memberID:      entry.MemberID,
 		opportunityID: opportunityID,
@@ -1313,26 +1478,71 @@ func piContainerName(caseID string, memberID string) string {
 	return containerName("aar-" + caseID + "-" + memberID)
 }
 
-func piRunArgs(opts Options, name string, home string, model string, instructions string) []string {
-	return []string{
+// piRunArgs returns the container arguments for one Pi agent.  envNames
+// lists host environment variables passed into the container, and agentArgs
+// selects the provider, model, and options.
+func piRunArgs(opts Options, name string, home string, envNames []string, agentArgs []string, instructions string) []string {
+	args := []string{
 		"run", "--rm",
 		"--name", name,
 		"--network", "host",
 		"--user", "0:0",
-		"-e", "HOME=/home/user",
-		"-e", "TMPDIR=/home/user",
-		"-e", "PI_CODING_AGENT_DIR=/home/user/.pi/agent",
-		"-e", "OPENROUTER_API_KEY",
-		"-e", "NODE_OPTIONS",
-		"-v", home + ":/home/user",
-		"-w", "/home/user",
-		opts.PiImage,
-		"--provider", "openrouter",
-		"--model", model,
-		"-e", opts.PiMCPAdapter,
-		"--mode", "json",
-		"-p", instructions,
+		"-e", "HOME=" + piContainerHome,
+		"-e", "TMPDIR=" + piContainerHome,
+		"-e", "PI_CODING_AGENT_DIR=" + piContainerHome + "/.pi/agent",
 	}
+	for _, env := range envNames {
+		args = append(args, "-e", env)
+	}
+	args = append(args,
+		"-e", "NODE_OPTIONS",
+		"-v", home+":"+piContainerHome,
+		"-w", piContainerHome,
+		opts.PiImage,
+	)
+	args = append(args, agentArgs...)
+	return append(args, "-e", opts.PiMCPAdapter, "--mode", "json", "-p", instructions)
+}
+
+// writePiSettings writes Pi settings that select the provider and model and
+// turn off Pi's built-in MCP extension, which pi-mcp-adapter replaces.
+func writePiSettings(settingsDir string, provider string, model string) error {
+	return writeJSONFile(filepath.Join(settingsDir, "settings.json"), map[string]any{
+		"defaultProvider": provider,
+		"defaultModel":    model,
+		"quietStartup":    true,
+		"extensions":      []string{"-builtin:mcp"},
+	})
+}
+
+// writePiMCPConfig writes the pi-mcp-adapter configuration for the case
+// server and tracks it as a secret, since it holds the MCP bearer token.  The
+// file sits in the Pi agent directory because the adapter skips unapproved
+// project servers in print mode.  With directTools false, the model reaches
+// the case tools through the adapter's single mcp tool.  With brave true, the
+// file adds Brave's MCP server.
+func (s *runState) writePiMCPConfig(settingsDir string, server string, mcpURL string, directTools bool, brave bool) error {
+	path := filepath.Join(settingsDir, "mcp-adapter.json")
+	s.trackSecretFile(path)
+	servers := map[string]any{
+		server: map[string]any{
+			"url":         mcpURL,
+			"headers":     map[string]string{"Authorization": "Bearer " + s.token},
+			"lifecycle":   "keep-alive",
+			"directTools": directTools,
+		},
+	}
+	if brave {
+		servers[lawyersearch.BraveServer] = lawyersearch.PiAdapterServer()
+	}
+	return writeJSONFile(path, map[string]any{
+		"settings": map[string]any{
+			"allowInstall":        false,
+			"namespaceProxyTools": false,
+			"outputGuard":         map[string]any{"maxBytes": piMCPOutputMaxBytes},
+		},
+		"mcpServers": servers,
+	})
 }
 
 func outputSubdir(outputDir string, name string) (string, error) {
@@ -1355,13 +1565,15 @@ func renderInstructions(path string, data instructionData) (string, error) {
 	return out.String(), nil
 }
 
-func writePiConfig(home string, entry councilRosterEntry, server string, mcpURL string, token string) (string, error) {
+// writePiConfig writes the Pi settings and model files for a council member
+// and returns the model id and the per-response output token limit.
+func writePiConfig(home string, entry councilRosterEntry) (string, int64, error) {
 	spec, err := piRequestSpec(entry)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if spec.Endpoint != "openrouter" {
-		return "", fmt.Errorf("Pi council requires openrouter endpoint for %s; got %s", entry.MemberID, spec.Endpoint)
+		return "", 0, fmt.Errorf("Pi council requires openrouter endpoint for %s; got %s", entry.MemberID, spec.Endpoint)
 	}
 	unsupported := []string{}
 	if spec.Request.Temperature != nil {
@@ -1371,28 +1583,21 @@ func writePiConfig(home string, entry councilRosterEntry, server string, mcpURL 
 		unsupported = append(unsupported, "top_p")
 	}
 	if len(unsupported) > 0 {
-		return "", fmt.Errorf("Pi council cannot enforce request fields for %s: %s", entry.MemberID, strings.Join(unsupported, " "))
+		return "", 0, fmt.Errorf("Pi council cannot enforce request fields for %s: %s", entry.MemberID, strings.Join(unsupported, " "))
 	}
 	model := spec.UpstreamModel()
 	settingsDir := filepath.Join(home, ".pi", "agent")
 	if err := os.MkdirAll(settingsDir, 0o755); err != nil {
-		return "", fmt.Errorf("create Pi settings dir: %w", err)
+		return "", 0, fmt.Errorf("create Pi settings dir: %w", err)
 	}
-	settings := map[string]any{
-		"defaultProvider": "openrouter",
-		"defaultModel":    model,
-		"quietStartup":    true,
+	if err := writePiSettings(settingsDir, "openrouter", model); err != nil {
+		return "", 0, err
 	}
-	if err := writeJSONFile(filepath.Join(settingsDir, "settings.json"), settings); err != nil {
-		return "", err
-	}
+	maxOutputTokens := *spec.WithFallbackMaxOutputTokens(piCouncilMaxOutputTokens).MaxOutputTokens()
 	modelEntry := map[string]any{
-		"id":   model,
-		"name": "AAR " + entry.MemberID + " " + model,
-	}
-	spec = spec.WithFallbackMaxOutputTokens(proceeding.DefaultRuntimeLimits().CouncilMaxOutputTokens)
-	if maxTokens := spec.MaxOutputTokens(); maxTokens != nil {
-		modelEntry["maxTokens"] = *maxTokens
+		"id":        model,
+		"name":      "AAR " + entry.MemberID + " " + model,
+		"maxTokens": maxOutputTokens,
 	}
 	if routing := spec.ProviderBody(); len(routing) > 0 {
 		modelEntry["compat"] = map[string]any{"openRouterRouting": routing}
@@ -1408,22 +1613,9 @@ func writePiConfig(home string, entry councilRosterEntry, server string, mcpURL 
 		},
 	}
 	if err := writeJSONFile(filepath.Join(settingsDir, "models.json"), models); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	mcpConfig := map[string]any{
-		"mcpServers": map[string]any{
-			server: map[string]any{
-				"url":       mcpURL,
-				"transport": "streamable-http",
-				"lifecycle": "keep-alive",
-				"headers":   map[string]string{"Authorization": "Bearer " + token},
-			},
-		},
-	}
-	if err := writeJSONFile(filepath.Join(home, ".mcp.json"), mcpConfig); err != nil {
-		return "", err
-	}
-	return model, nil
+	return model, maxOutputTokens, nil
 }
 
 func piRequestSpec(entry councilRosterEntry) (modelrequest.Spec, error) {
@@ -1460,7 +1652,7 @@ func (s *runState) startProcess(ctx context.Context, name string, kind string, c
 	stdoutWriter := io.Writer(stdout)
 	var stdoutFilter *piTailLogWriter
 	var stdoutCounter *processOutputCounter
-	if councilTarget != nil && strings.HasPrefix(name, "pi-") {
+	if strings.HasPrefix(name, "pi-") {
 		stdoutCounter = newProcessOutputCounter(stdout)
 		stdoutFilter = newPiTailLogWriter(stdoutCounter)
 		stdoutWriter = stdoutFilter
@@ -1518,8 +1710,8 @@ func (s *runState) startProcess(ctx context.Context, name string, kind string, c
 			s.agentErrs <- fmt.Errorf("%s process %s failed: %w", kind, name, waitErr)
 			return
 		}
-		if kind == "docker" && strings.HasPrefix(name, "openclaw-") {
-			if err := s.handleOpenClawLawyerExit(ctx, name); err != nil {
+		if role, ok := lawyerProcessRole(name); ok {
+			if err := s.handleLawyerExit(ctx, kind, name, role); err != nil {
 				s.agentErrs <- err
 			}
 			return
@@ -1907,6 +2099,11 @@ func (s *runState) stopAgents() error {
 	var errs []error
 	for _, proc := range processes {
 		if strings.TrimSpace(proc.stopName) != "" {
+			if strings.HasPrefix(proc.name, openClawLawyerProcessPrefix) && !proc.isExited() {
+				if err := exportOpenClawTrajectory(proc); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			if err := removeProcessContainer(proc); err != nil {
 				errs = append(errs, err)
 				continue
@@ -1973,6 +2170,10 @@ func containerRemovalMissingOutput(message string) bool {
 		strings.Contains(message, "does not exist")
 }
 
+func containerNotRunningOutput(message string) bool {
+	return containerRemovalMissingOutput(message) || strings.Contains(strings.ToLower(message), "is not running")
+}
+
 func waitProcessExit(proc *processRecord, timeout time.Duration) (processExit, error) {
 	select {
 	case exit := <-proc.done:
@@ -2016,6 +2217,11 @@ func writeRunSummary(outDir string, result proceeding.Result, opts Options) erro
 		"error":                               result.Error,
 		"failure":                             result.Failure,
 		"auto_lawyers":                        opts.AutoLawyers,
+		"plaintiff_lawyer_agent":              opts.PlaintiffLawyerAgent,
+		"defendant_lawyer_agent":              opts.DefendantLawyerAgent,
+		"lawyer_model":                        opts.LawyerModel,
+		"lawyer_thinking":                     opts.LawyerThinking,
+		"lawyer_search":                       opts.LawyerSearch,
 		"mcp_public_base_url":                 opts.MCPPublicBaseURL,
 		"openclaw_lawyer_start_delay_seconds": opts.OpenClawStartDelaySeconds,
 		"council_output_limit_bytes":          opts.CouncilOutputLimitBytes,

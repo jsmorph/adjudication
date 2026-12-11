@@ -5,7 +5,7 @@
 | Procedural validation | The Lean engine checks actions, phases, role authority, and selected limits.  [Procedure Execution](logic.md) describes the request loop, and the [implementation matrix](ARCP-matrix.md) records rule coverage. |
 | Replay verification | `adc verify-certificate` checks accepted transitions against the packet's final state.  The [manual](../manual.md#adc-verify-certificate) describes the files and checks. |
 | Attested execution | The [Docker runbook](../Dockerfile.md) describes EC2 NitroTPM execution and artifact verification. |
-| External agents | OpenClaw lawyers and Pi jurors act through the case-owned Role API and MCP adapter.  Judge and clerk roles use direct model calls.  [Agents](agents.md) describes their placement and lifecycle. |
+| External agents | Pi or OpenClaw lawyers and Pi jurors act through the case-owned Role API and MCP adapter.  Judge and clerk roles use direct model calls.  [Agents](agents.md) describes their placement and lifecycle. |
 | Jury selection | A request-spec pool supplies candidates for questionnaires, voir dire, challenges, and empanelment.  See [Juries](juries.md). |
 | Protective orders | Judge actions record and lift orders.  Access enforcement based on those orders remains unimplemented.  See [Protective Orders](protectiveorders.md). |
 | Court profiles | Built-in profiles select jurisdiction policy, and local-rule overrides adjust supported limits.  See [Courts](courts.md) and [Local Rules Limits](limits.md). |

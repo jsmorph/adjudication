@@ -1426,10 +1426,10 @@ func lawyerToolSpecs(opportunity Opportunity) []map[string]any {
 	}
 	if evidenceSubmissionAllowed(opportunity) {
 		specs = append(specs,
-			httpToolSpec("begin_evidence_upload", "Begin a chunked evidence upload.", beginEvidenceUploadSchema(), false),
+			httpToolSpec("begin_evidence_upload", "Begin a chunked upload for evidence larger than max_direct_submitted_evidence_bytes.", beginEvidenceUploadSchema(), false),
 			httpToolSpec("write_evidence_chunk", "Write one base64 chunk into an upload session.", writeEvidenceChunkSchema(), false),
 			httpToolSpec("commit_evidence_upload", "Verify and admit a completed evidence upload.", commitEvidenceUploadSchema(), false),
-			httpToolSpec("submit_evidence", "Submit source evidence with provenance.", submittedEvidenceSchema(), false),
+			httpToolSpec("submit_evidence", "Submit source evidence with provenance: text in content, or base64 in content_base64, up to max_direct_submitted_evidence_bytes.", submittedEvidenceSchema(), false),
 		)
 	}
 	specs = append(specs, httpToolSpec("submit_decision", "Submit the legal act for the current opportunity.", submitDecisionHTTPSchema(opportunity.AllowedTools), false))

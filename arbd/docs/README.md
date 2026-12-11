@@ -11,7 +11,7 @@ These documents cover AARD rules, practice guidance, process references, evidenc
 | [Evidence Handling](evidence-handling.md) | Evidence custody, evidence APIs, upload rules, and inspection. |
 | [Councils](councils.md) | Council selection and answer notes. |
 | [Parameters](params.md) | Policy and runtime parameter notes. |
-| [OpenClaw Attorneys](openclaw-attorneys.md) | OpenClaw lawyer notes. |
+| [Degree Lawyers](lawyers.md) | Pi and OpenClaw lawyer notes. |
 | [Attested AARD Dev Host Requirements](attested-dev-host.md) | `dev` host, S3, IAM, secret, Docker build, and verification requirements for attested AARD runs. |
 
 ## Specifications

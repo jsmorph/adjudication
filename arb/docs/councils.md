@@ -8,7 +8,7 @@ The runtime draws council members from a pool file, converts the draw into Lean 
 |---|---|---|
 | CLI configuration | [case command](../runtime/cmd/aar/case.go) | Loads policy, applies `--council-size` and `--council-pool`, and builds proceeding options. |
 | Pool loading | [persona loader](../../common/persona/persona.go) | Reads the pool file, validates model ids, resolves persona files, and loads persona text. |
-| Sampling | [council sampler](../runtime/proceeding/council_preflight.go) | Shuffles pool records without replacement, checks direct-backend availability, and assigns seat ids. |
+| Sampling | [council sampler](../runtime/proceeding/council_preflight.go) | Shuffles pool records without replacement, checks model availability, and assigns seat ids. |
 | Engine initialization | [Lean engine](../engine/Main.lean) | Requires exact council length, requires unique member ids, rewrites all members to `seated`, and opens the case. |
 | Recording | [main proceeding](../runtime/proceeding/run.go) and [renderer](../runtime/proceeding/render.go) | Writes the constituted council into the initialization event and the final run evidence. |
 | Deliberation order | [Lean engine](../engine/Main.lean) | Selects the first seated member who has not yet voted in the current round. |
@@ -29,7 +29,7 @@ Each usable line becomes one independent sampleable record.  The loader resolves
 
 [The council sampler](../runtime/proceeding/council_preflight.go) receives the parsed pool and the already-validated `council_size`.  It requires `council_size <= len(specs)`, builds an index list over the pool records, and draws from that index list with `crypto/rand`.  Each successful draw removes one index from the remaining set, so sampling proceeds without replacement across the pool records for that run.
 
-The draw order determines the seat ids.  The first sampled record becomes `C1`, the second becomes `C2`, and the sequence continues until the runtime has drawn `council_size` records.  Each drawn seat carries the assigned `member_id`, model id, persona filename, persona text, and request specification.  The direct backend preflights candidates with a short completion and records replacements.  The `councilapi` backend seats external clients without a model call during startup.
+The draw order determines the seat ids.  The first sampled record becomes `C1`, the second becomes `C2`, and the sequence continues until the runtime has drawn `council_size` records.  Each drawn seat carries the assigned `member_id`, model id, persona filename, persona text, and request specification.  Before seating a candidate, the sampler sends its request specification a short availability request.  A candidate that fails is replaced by the next record in the draw, and `run.go` records each replacement as a `council_member_replaced` event.  The check runs for both the direct and `councilapi` backends.
 
 The runtime keeps the persona text for prompting, but the public council metadata carries the seat id, model id, persona filename, and request specification.  That separation appears directly in [the council seat type](../runtime/proceeding/types.go), where `PersonaText` is excluded from JSON output.  The draw therefore produces both the public description of the council and the private prompt material that the council runtime will later feed to each model.
 

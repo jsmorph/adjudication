@@ -92,7 +92,7 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "  council-replay  Re-run one council member against saved AAR output")
 	fmt.Fprintln(w, "  juror-replay  Run one fresh juror deliberation from saved AAR output")
 	fmt.Fprintln(w, "  mcp        Run the AAR MCP service")
-	fmt.Fprintln(w, "  run        Run one local case with OpenClaw lawyers and Pi council")
+	fmt.Fprintln(w, "  run        Run one local case with Pi or OpenClaw lawyers and a Pi council")
 	fmt.Fprintln(w, "  service    Run the multi-case AAR HTTP service")
 	fmt.Fprintln(w, "  complain   Draft complaint.md from a situation markdown file")
 	fmt.Fprintln(w, "  validate   Validate a complaint file")

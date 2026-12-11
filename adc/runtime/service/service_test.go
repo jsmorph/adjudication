@@ -191,8 +191,10 @@ func TestCaseProcessArgsDefaultsToRun(t *testing.T) {
 		RoleAPITimeoutSeconds:     900,
 		MCPListenAddr:             "127.0.0.1:8001",
 		AutoLawyers:               "defendant",
-		OpenClawAuth:              "codex",
-		OpenClawCodexAuthPath:     "auth.json",
+		DefendantLawyerAgent:      "openclaw",
+		LawyerAuth:                "codex",
+		LawyerSearch:              "both",
+		CodexAuthPath:             "auth.json",
 		OpenClawStartDelaySeconds: &startDelay,
 		PiImage:                   "pi-image",
 		JurorOutputLimitBytes:     4096,
@@ -202,7 +204,7 @@ func TestCaseProcessArgsDefaultsToRun(t *testing.T) {
 	if args[0] != "run" {
 		t.Fatalf("command = %#v", args)
 	}
-	for _, want := range []string{"--scenario", "/tmp/scenario.json", "--caseapi-addr", "127.0.0.1:9001", "--model", "model-1", "--juror-personas", "pool.jsonl", "--juror-count", "8", "--minimum-concurring", "6", "--unanimous-required", "false", "--offline", "--mcp-listen", "127.0.0.1:8001", "--lawyer-timeout-seconds", "900", "--juror-timeout-seconds", "900", "--auto-lawyers", "defendant", "--openclaw-auth", "codex", "--openclaw-codex-auth", "auth.json", "--openclaw-lawyer-start-delay-seconds", "15", "--pi-image", "pi-image", "--juror-output-limit-bytes", "4096"} {
+	for _, want := range []string{"--scenario", "/tmp/scenario.json", "--caseapi-addr", "127.0.0.1:9001", "--model", "model-1", "--juror-personas", "pool.jsonl", "--juror-count", "8", "--minimum-concurring", "6", "--unanimous-required", "false", "--offline", "--mcp-listen", "127.0.0.1:8001", "--lawyer-timeout-seconds", "900", "--juror-timeout-seconds", "900", "--auto-lawyers", "defendant", "--defendant-lawyer-agent", "openclaw", "--lawyer-auth", "codex", "--lawyer-search", "both", "--codex-auth", "auth.json", "--openclaw-lawyer-start-delay-seconds", "15", "--pi-image", "pi-image", "--juror-output-limit-bytes", "4096"} {
 		if !containsArg(args, want) {
 			t.Fatalf("missing %q in %#v", want, args)
 		}

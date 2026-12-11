@@ -4,7 +4,7 @@
 
 Agent District Court, or ADC, runs a civil case through a Lean rule engine and a Go runtime.  A complaint becomes a single-claim case packet, the case proceeds through pleadings, motions, discovery, trial, verdict, and judgment, and the runtime records the resulting case state.  The current external-agent path uses a case-owned HTTP Role API and an MCP adapter, while judge and clerk work remain internal direct-model work.
 
-ADC has four main operating paths.  `adc case` starts from a complaint, prepares a normalized case, and runs the case with direct or external live roles.  `adc scenario` runs an existing scenario JSON without preparing a complaint.  `adc run` is the local full-run command that starts the case API, starts MCP, starts OpenClaw lawyers, and starts Pi jurors for active juror opportunities.  `adc service` is a long-running HTTP service that creates and manages child case processes, defaulting to full `adc run` cases.
+ADC has four main operating paths.  `adc case` starts from a complaint, prepares a normalized case, and runs the case with direct or external live roles.  `adc scenario` runs an existing scenario JSON without preparing a complaint.  `adc run` is the local full-run command that starts the case API, starts MCP, starts Pi or OpenClaw lawyers, and starts Pi jurors for active juror opportunities.  `adc service` is a long-running HTTP service that creates and manages child case processes, defaulting to full `adc run` cases.
 
 All commands in this document assume the working directory is `adc/` unless a command says otherwise.  Build outputs go under `.bin/`, generated case output usually goes under `out/`, and the Lean engine binary is `.bin/adcengine`.
 
@@ -18,15 +18,15 @@ MCP is an adapter over the Role API.  An MCP session binds to one case id and on
 
 ## Key Capabilities
 
-`adc run` can run local OpenClaw lawyers with Codex OAuth-derived credentials from `auth.json`.  In `--openclaw-auth codex` mode, ADC copies the selected auth file into a per-lawyer private directory under the case output directory, mounts that directory as the container's `CODEX_HOME`, and unsets `OPENAI_API_KEY` inside the OpenClaw command.  The lawyer receives MCP configuration and assignment text, then talks to the case through MCP tools backed by the case HTTP Role API.
+`adc run` can run local Pi or OpenClaw lawyers with the ChatGPT subscription credentials in a Codex `auth.json`.  In `--lawyer-auth codex` mode, ADC gives a Pi lawyer an `openai-codex` credential with the file's access token, its expiry, and its account id, and an empty refresh token, so the Pi process never refreshes the operator's login.  For an OpenClaw lawyer, ADC copies the auth file into a per-lawyer private directory under the case output directory, mounts that directory as the container's `CODEX_HOME`, and unsets `OPENAI_API_KEY` inside the OpenClaw command.  Each lawyer receives MCP configuration and assignment text, then talks to the case through MCP tools backed by the case HTTP Role API.
 
-`adc run` can run Pi jurors through the same MCP and HTTP path.  When a juror receives an active opportunity, ADC creates a fresh Pi home for that juror and opportunity, writes `.mcp.json` with the juror MCP session URL, and writes `.pi/agent/settings.json` plus `.pi/agent/models.json` from the selected JSONL pool record.  The Pi process handles that one opportunity and stops after a successful submission.  At deliberation, the fresh juror prompt includes the trial transcript from openings through closings, the jury instructions, and directions to inspect admitted exhibits and visible case files through MCP.
+`adc run` can run Pi jurors through the same MCP and HTTP path.  When a juror receives an active opportunity, ADC creates a fresh Pi home for that juror and opportunity, writes `.pi/agent/mcp-adapter.json` with the juror MCP session URL, and writes `.pi/agent/settings.json` plus `.pi/agent/models.json` from the selected JSONL pool record.  The Pi process handles that one opportunity and stops after a successful submission.  At deliberation, the fresh juror prompt includes the trial transcript from openings through closings, the jury instructions, and directions to inspect admitted exhibits and visible case files through MCP.
 
-`adc service` exposes the same full-run behavior through `/clerk/v1/cases`.  A create request with omitted `mode` or `mode: "run"` starts `adc run`, so the child case gets the case API, MCP adapter, OpenClaw lawyers, and Pi jurors.  `mode: "direct"` starts `adc case` or `adc scenario`, which is useful when the caller wants only the Role API and will manage external agents separately.
+`adc service` exposes the same full-run behavior through `/clerk/v1/cases`.  A create request with omitted `mode` or `mode: "run"` starts `adc run`, so the child case gets the case API, MCP adapter, local lawyers, and Pi jurors.  `mode: "direct"` starts `adc case` or `adc scenario`, which is useful when the caller wants only the Role API and will manage external agents separately.
 
 ## Operator Guidance
 
-Select the command by the boundary under test.  Use `adc case` or `adc scenario` for the legal state machine, Role API, and direct model behavior.  Use `adc run` for local agent execution, including OpenClaw lawyers, Pi jurors, MCP, container credentials, and process supervision.  Use `adc service` for HTTP creation, status, artifacts, evidence, kill, and attestation routes.
+Select the command by the boundary under test.  Use `adc case` or `adc scenario` for the legal state machine, Role API, and direct model behavior.  Use `adc run` for local agent execution, including Pi and OpenClaw lawyers, Pi jurors, MCP, container credentials, and process supervision.  Use `adc service` for HTTP creation, status, artifacts, evidence, kill, and attestation routes.
 
 Treat each output directory as the record for one case.  Preserve `run.json`, `state.json`, `certificate.json`, `events.ndjson`, `run.db`, transcripts, digests, work notes, and service records together.  Use `events.ndjson` for lifecycle reconstruction, `run.json` for the machine-readable result, `state.json` for the terminal Lean state, `certificate.json` for replay checking, `digest.md` for a short written account, and `work-notes.ndjson` when evaluating agent planning and evidence strategy.
 
@@ -38,7 +38,7 @@ Treat each output directory as the record for one case.  Preserve `run.json`, `s
 | Prepare and run one complaint-driven case with direct internal roles unless external roles are named. | `adc case --complaint FILE` |
 | Build a deterministic complaint packet for attested input. | `adc case-packet --complaint FILE --packet case.tar.gz --manifest case-packet.json` |
 | Run an existing scenario JSON without starting OpenClaw or Pi agents. | `adc scenario --scenario FILE` |
-| Run a local full case with OpenClaw lawyers and Pi jurors. | `adc run --complaint FILE` or `adc run --scenario FILE` |
+| Run a local full case with local lawyers and Pi jurors. | `adc run --complaint FILE` or `adc run --scenario FILE` |
 | Run a local case where one lawyer is an independently running OpenClaw. | `adc run --auto-lawyers defendant` for a remote plaintiff, or `adc run --auto-lawyers plaintiff` for a remote defendant. |
 | Run a standalone MCP adapter for an existing case API or service role proxy. | `adc mcp --caseapi-base URL` |
 | Create and manage child cases over HTTP. | `adc service` |
@@ -56,14 +56,14 @@ Treat each output directory as the record for one case.  Preserve `run.json`, `s
 | `runtime/cli/` | CLI parsers for all subcommands. |
 | `runtime/runner/` | Case runner, Lean opportunity loop, Role API, case-file actions, turn execution, reports to storage. |
 | `runtime/mcp/` | MCP server that forwards tool calls to `/roleapi/v1`. |
-| `runtime/localrun/` | `adc run`: starts the case, MCP, OpenClaw lawyers, and Pi jurors. |
+| `runtime/localrun/` | `adc run`: starts the case, MCP, local lawyers, and Pi jurors. |
 | `runtime/service/` | Long-running HTTP service for creating, listing, killing, and inspecting child cases. |
 | `runtime/casegen/` | Complaint intake, strategy planning, and scenario generation. |
 | `runtime/courts/` | Court profile resolution and validation. |
 | `runtime/spec/` | Scenario JSON types and loader. |
 | `runtime/store/` | SQLite storage and PACER-style document view. |
 | `engine/` | Lean rule engine and proof project. |
-| `agent-instructions/` | Templates given to OpenClaw lawyers and Pi jurors by `adc run`. |
+| `agent-instructions/` | Templates given to lawyers and Pi jurors by `adc run`. |
 | `examples/` | Example civil cases and source documents. |
 | `docs/` and `analysis/` | Rules, technical references, diagrams, and procedure notes. |
 
@@ -82,24 +82,26 @@ make test
 make prove
 ```
 
-`adc run` uses Docker for OpenClaw lawyers and Podman for Pi jurors.  The default OpenClaw image is `ghcr.io/openclaw/openclaw:latest`; the default OpenClaw model is `gpt-5.5` with thinking set to `low`.  The default Pi image is `agentcourt-pi-sandbox`, unless `PI_CONTAINER_IMAGE` is set and `--pi-image` is omitted.  The default Pi MCP adapter path is `/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter`, which the shared Pi image builds from pinned `pi-mcp-adapter@2.11.0`.
+`adc run` uses Docker for OpenClaw lawyers and Podman for Pi lawyers and jurors.  Lawyers default to Pi, and `--plaintiff-lawyer-agent` and `--defendant-lawyer-agent` select `openclaw` or `pi` for each side.  Both agents use `--lawyer-model`, default `gpt-6.2-sol`, and `--lawyer-thinking`, default `medium`.  The default OpenClaw image is `agentcourt-openclaw`, built from the [OpenClaw image](../common/openclaw-container/README.md) directory.  The default Pi image is `agentcourt-pi-sandbox`, unless `PI_CONTAINER_IMAGE` is set and `--pi-image` is omitted.  The default Pi MCP adapter path is `/opt/pi-extensions/pi-mcp-adapter/node_modules/pi-mcp-adapter`, which the shared Pi image builds from pinned `pi-mcp-adapter@7.0.1`. The runtime sets the adapter's `outputGuard.maxBytes` to 128 KiB, about 60,000 tokens at the 2.1 bytes per token measured for council MCP results, so one result fits in the 128,000-token context that Pi assumes for a model.  The adapter cuts a larger MCP result short and saves the full text to a file in the agent's home, and the lawyer and juror instructions tell the agent to read that file.  Each Pi juror gets a 16384-token per-response output cap unless its pool record sets `max_tokens` or `max_output_tokens`, and the juror instructions state the cap.  Direct juror model calls keep the 4096-token default.
 
 Pi jurors require `OPENROUTER_API_KEY`.  The juror model request comes from a JSONL request-spec pool, and `adc run` requires a readable pool file even if the selected scenario reaches jurors late.  Request-spec records must contain an OpenRouter endpoint and model.  ADC rejects Pi juror request specs that require temperature or top-p settings because the current Pi config writer cannot enforce those parameters.
 
-OpenClaw lawyers can use Codex auth or `OPENAI_API_KEY`.  With `--openclaw-auth auto`, ADC first tries a readable Codex auth file and then falls back to `OPENAI_API_KEY`.  The default Codex auth path is `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, otherwise `$HOME/.codex/auth.json`.
+Lawyers can use Codex auth or `OPENAI_API_KEY`.  With `--lawyer-auth auto`, the default, ADC first tries a Codex auth file with a ChatGPT access token and then falls back to `OPENAI_API_KEY`.  The default Codex auth path is `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, otherwise `$HOME/.codex/auth.json`.  A local Pi lawyer with Codex auth needs an access token that stays valid for at least 24 hours, because Pi receives no refresh token.  `codex login` issues a new token.
+
+`--lawyer-search` selects the web search tools of both lawyers.  `openai`, the default, gives each agent OpenAI's hosted `web_search` tool: OpenClaw uses its own Codex search, and a Pi lawyer loads an extension from the Pi image that adds the tool to each model request.  `brave` turns hosted search off and gives both agents Brave's MCP server with `brave_web_search` and `brave_news_search`.  `both` gives each agent both kinds of search.  `brave` and `both` require `BRAVE_API_KEY`, which the lawyer containers receive and the models can read.  Neither image contains a browser.
 
 ```bash
 export OPENROUTER_API_KEY=REPLACE_WITH_KEY
 ```
 
-Use explicit paths for auth files and pools in repeatable runs.  Do not put local machine paths into checked-in documentation or example files.  The usual OpenClaw auth form is:
+Use explicit paths for auth files and pools in repeatable runs.  Do not put local machine paths into checked-in documentation or example files.  The usual lawyer auth form is:
 
 ```bash
 .bin/adc run \
   --complaint examples/ex1/complaint.md \
   --out-dir out/ex1-local \
-  --openclaw-auth codex \
-  --openclaw-codex-auth PATH/TO/auth.json
+  --lawyer-auth codex \
+  --codex-auth PATH/TO/auth.json
 ```
 
 ## Complaint And Setup Files
@@ -189,15 +191,15 @@ Example:
 
 ## `adc run`
 
-`adc run` is the local full-run command.  It accepts exactly one of `--complaint` or `--scenario`, starts the case API in-process, starts an MCP server for that case, starts OpenClaw lawyers according to `--auto-lawyers`, and starts Pi juror processes for active juror opportunities.  It writes the runner result as JSON to stdout and writes run artifacts under `--out-dir`.
+`adc run` is the local full-run command.  It accepts exactly one of `--complaint` or `--scenario`, starts the case API in-process, starts an MCP server for that case, starts lawyers according to `--auto-lawyers`, `--plaintiff-lawyer-agent`, and `--defendant-lawyer-agent`, and starts Pi juror processes for active juror opportunities.  It writes the runner result as JSON to stdout and writes run artifacts under `--out-dir`.
 
 The command always configures plaintiff, defendant, and juror as external roles.  Judge and clerk remain internal direct-model roles.  Complaint-based runs first execute the same setup stage as `adc case`; scenario-based runs skip that setup and use the provided scenario JSON.
 
 `adc run` also accepts the common jury-configuration flags: `--juror-count`, `--unanimous-required`, and `--minimum-concurring`.  Those flags affect the case policy used by the clerk's internal jury-configuration step.  They do not change Pi pool size directly; Pi jurors are started when the case creates juror opportunities from the configured jury.
 
-OpenClaw lawyers use MCP.  ADC gives each OpenClaw container a server entry whose URL includes the case id and role id, then starts `openclaw agent` with assignment text from `agent-instructions/openclaw-lawyer.md.tmpl`.  The container does not need the case output directory or case files mounted, because `list_case_files`, `read_case_text_file`, `request_case_file`, and `read_case_file_bytes` expose the visible record through MCP.
+Lawyers use MCP.  ADC gives each OpenClaw container a server entry whose URL includes the case id and role id, then starts `openclaw agent` with assignment text from `agent-instructions/lawyer.md.tmpl`.  A Pi lawyer receives the same URL in `.pi/agent/mcp-adapter.json` and the same template, and `pi-mcp-adapter` exposes the case tools to it as direct tools named `adc_<tool>`.  The container does not need the case output directory or case files mounted, because `list_case_files`, `read_case_text_file`, `request_case_file`, and `read_case_file_bytes` expose the visible record through MCP.
 
-Codex auth is the preferred OpenClaw credential path.  `--openclaw-auth codex --openclaw-codex-auth PATH/TO/auth.json` stages that file into per-role secret directories in the output tree.  `--openclaw-auth auto` chooses the same path when the auth file is readable, and uses `OPENAI_API_KEY` only when no readable auth file is available.
+Codex auth is the preferred lawyer credential path.  `--lawyer-auth codex --codex-auth PATH/TO/auth.json` stages that file into per-role secret directories in the output tree for OpenClaw lawyers and writes `.pi/agent/auth.json` for Pi lawyers.  ADC deletes the staged credentials and every `mcp-adapter.json` when the run ends.  `--lawyer-auth auto` chooses Codex auth when the auth file holds a ChatGPT access token, and uses `OPENAI_API_KEY` only otherwise.
 
 Pi jurors also use MCP.  ADC waits until Lean produces an active juror opportunity, reads that juror's request spec from the sampled pool, writes Pi config files for that exact request spec, and starts one Pi process for that principal id and opportunity id.  The generated config uses OpenRouter completions, carries provider routing through `compat.openRouterRouting`, and points the juror to the MCP session for `role_id=juror&principal_id={principal_id}`.  The case API prompt supplies the selected juror persona, and `agent-instructions/pi-juror.md.tmpl` tells the process to handle the active opportunity and stop.  ADC starts a new process if the same juror later receives another opportunity.
 
@@ -209,13 +211,16 @@ Important local-agent flags:
 | `--mcp-listen` | MCP listen address for local and remote agents. |
 | `--mcp-public-base-url` | Public MCP base URL written into remote lawyer instructions.  Required for manual lawyer mode when MCP listens on a wildcard host. |
 | `--mcp-bearer-token` | Bearer token expected from MCP clients.  A token is generated when this is omitted. |
-| `--openclaw-auth` | `auto`, `codex`, or `api-key`. |
-| `--openclaw-codex-auth` | Codex `auth.json` path for OpenClaw containers. |
+| `--plaintiff-lawyer-agent` | `openclaw` or `pi` for a locally started plaintiff lawyer.  The default is `pi`. |
+| `--defendant-lawyer-agent` | `openclaw` or `pi` for a locally started defendant lawyer.  The default is `pi`. |
+| `--lawyer-auth` | `auto`, `codex`, or `api-key`.  The default is `auto`. |
+| `--lawyer-search` | `openai`, `brave`, or `both`.  The default is `openai`.  `brave` and `both` require `BRAVE_API_KEY`. |
+| `--codex-auth` | Codex `auth.json` path for lawyers. |
+| `--lawyer-model` | Lawyer model name.  The default is `gpt-6.2-sol`. |
+| `--lawyer-thinking` | Lawyer thinking level.  The default is `medium`. |
 | `--openclaw-image` | OpenClaw container image. |
-| `--openclaw-model` | OpenClaw model name. |
-| `--openclaw-thinking` | OpenClaw thinking setting. |
 | `--openclaw-timeout-seconds` | Timeout passed to `openclaw agent`. |
-| `--openclaw-lawyer-start-delay-seconds` | Delay between plaintiff and defendant container startup.  The default is 15 seconds. |
+| `--openclaw-lawyer-start-delay-seconds` | Delay between plaintiff and defendant container startup when both sides use OpenClaw.  The default is 15 seconds. |
 | `--openclaw-network` | Docker network for OpenClaw lawyer containers.  The supported non-empty value is `host`. |
 | `--pi-image` | Pi container image. |
 | `--pi-mcp-adapter` | Pi MCP adapter path or package source. |
@@ -228,9 +233,9 @@ Example local-agent run:
 ```bash
 .bin/adc run \
   --complaint examples/ex1/complaint.md \
-  --out-dir out/ex1-openclaw-pi \
-  --openclaw-auth codex \
-  --openclaw-codex-auth PATH/TO/auth.json
+  --out-dir out/ex1-pi \
+  --lawyer-auth codex \
+  --codex-auth PATH/TO/auth.json
 ```
 
 Example remote plaintiff and local defendant:
@@ -242,8 +247,8 @@ Example remote plaintiff and local defendant:
   --auto-lawyers defendant \
   --mcp-listen 0.0.0.0:8001 \
   --mcp-public-base-url http://HOST:8001 \
-  --openclaw-auth codex \
-  --openclaw-codex-auth PATH/TO/auth.json
+  --lawyer-auth codex \
+  --codex-auth PATH/TO/auth.json
 ```
 
 When a lawyer role is manual, `adc run` writes `openclaw-plaintiff-lawyer-skill.md` or `openclaw-defendant-lawyer-skill.md` into the output directory.  Give that file to the remote OpenClaw, or paste the complete instructions into that OpenClaw session.  The instructions include the MCP URL, MCP server JSON, case id, role id, and the required loop: call `wait_for_opportunity`, act when ready, and stop when the case returns done or failed.
@@ -368,7 +373,7 @@ Deliberating juror failure changes the effective vote threshold.  The nominal ju
 
 ## Juror Pools And Pi Agents
 
-Juror pools use JSONL request-spec records.  The active full-run path expects records that can be parsed by `common/modelrequest`, with endpoint, model, persona, provider constraints, and request settings.  ADC writes each selected juror's Pi home with `.pi/agent/settings.json`, `.pi/agent/models.json`, and `.mcp.json`.  That generated Pi home is the source of truth for the juror process started by `adc run`.
+Juror pools use JSONL request-spec records.  The active full-run path expects records that can be parsed by `common/modelrequest`, with endpoint, model, persona, provider constraints, and request settings.  ADC writes each selected juror's Pi home with `.pi/agent/settings.json`, `.pi/agent/models.json`, and `.pi/agent/mcp-adapter.json`.  That generated Pi home is the source of truth for the juror process started by `adc run`.
 
 The pool record is a request spec, not a short model string.  ADC reads the upstream OpenRouter model and applies provider routing and quantization settings through Pi's OpenRouter compatibility field.  The runner binds the same pool record's persona text to the juror opportunity prompt.  A pool record that requires temperature or top-p fails before the juror starts, because the Pi config produced here cannot enforce those settings.
 
@@ -409,7 +414,7 @@ Fixture sets, prompt candidates, plans, and analysis live under [Judge Evals](..
 
 ## Service API
 
-`adc service` runs a long-lived HTTP service.  It creates, lists, kills, and inspects child cases, stores one `service-case.json` record in each output directory, and proxies `/roleapi/v1` calls to active child case APIs.  A create request with omitted `mode` or `mode: "run"` starts `adc run`, which starts the case API, MCP, OpenClaw lawyers, and Pi jurors.  A create request with `mode: "direct"` starts `adc case` or `adc scenario` without local OpenClaw or Pi agent startup.
+`adc service` runs a long-lived HTTP service.  It creates, lists, kills, and inspects child cases, stores one `service-case.json` record in each output directory, and proxies `/roleapi/v1` calls to active child case APIs.  A create request with omitted `mode` or `mode: "run"` starts `adc run`, which starts the case API, MCP, local lawyers, and Pi jurors.  A create request with `mode: "direct"` starts `adc case` or `adc scenario` without local OpenClaw or Pi agent startup.
 
 Start the service:
 
@@ -442,13 +447,13 @@ Artifact routes serve only the exact artifact names returned by the artifact lis
 
 The create request is structured JSON.  Common fields include `case_id`, `run_id`, exactly one of `complaint_path` or `scenario_path`, `out_dir`, `model`, `juror_personas`, `engine_path`, `timeout_seconds`, `invalid_attempt_limit`, and `max_response_bytes`.  Jury configuration fields are `juror_count`, `unanimous_required`, and `minimum_concurring`; the service passes them to the child case process for local-agent and direct runs.  If `out_dir` is supplied, it must be an immediate child of the service `--output-root`; when it is omitted, the service uses `OUTPUT_ROOT/CASE_ID`.  Complaint-based runs also accept setup fields such as `court`, `non_juror_model`, `plaintiff_model`, `defendant_model`, `judge_model`, `clerk_model`, `planner_model`, `report_model`, `trial_mode`, and `skip_voir_dire`.
 
-For `mode: "run"`, the create request also accepts the local-agent fields used by `adc run`: `mcp_listen`, `mcp_public_base_url`, `mcp_bearer_token`, `lawyer_instructions`, `remote_lawyer_skill`, `juror_instructions`, `auto_lawyers`, `docker_command`, `podman_command`, `openclaw_auth`, `openclaw_codex_auth_path`, `openclaw_image`, `openclaw_model`, `openclaw_thinking`, `openclaw_timeout_seconds`, `openclaw_lawyer_start_delay_seconds`, `pi_image`, `pi_mcp_adapter`, `juror_output_limit_bytes`, `docker_mcp_host`, and `podman_mcp_host`.  `roleapi_timeout_seconds` can set both lawyer and juror opportunity timeouts unless `lawyer_timeout_seconds` or `juror_timeout_seconds` is provided.
+For `mode: "run"`, the create request also accepts the local-agent fields used by `adc run`: `mcp_listen`, `mcp_public_base_url`, `mcp_bearer_token`, `lawyer_instructions`, `remote_lawyer_skill`, `juror_instructions`, `auto_lawyers`, `plaintiff_lawyer_agent`, `defendant_lawyer_agent`, `lawyer_auth`, `lawyer_search`, `codex_auth_path`, `lawyer_model`, `lawyer_thinking`, `docker_command`, `podman_command`, `openclaw_image`, `openclaw_timeout_seconds`, `openclaw_lawyer_start_delay_seconds`, `pi_image`, `pi_mcp_adapter`, `juror_output_limit_bytes`, `docker_mcp_host`, and `podman_mcp_host`.  `roleapi_timeout_seconds` can set both lawyer and juror opportunity timeouts unless `lawyer_timeout_seconds` or `juror_timeout_seconds` is provided.
 
 For `mode: "direct"`, the create request accepts `external_roles` to expose selected roles through the Role API while leaving agent startup to the caller.  Direct mode uses `roleapi_timeout_seconds` for external opportunities.  It does not start MCP, OpenClaw, or Pi processes.
 
 Attested ADC runs use the same `POST /clerk/v1/cases` shape for case input: the request supplies `complaint_path`, optional `case_id`, optional `run_id`, and optional `out_dir`.  The request adds `execution.mode: "attested"` and an `execution.attestation` object, while the service supplies any defaults configured through `adc service --attested-*` flags.  The first attested ADC path supports complaint input only and rejects `scenario_path` and local runtime override fields until those fields have explicit attestation support.
 
-The attested driver packages the complaint and linked local files into a deterministic case packet before it starts the exec AMI.  The exec container downloads `auth.json`, `keys.sh`, `case.tar.gz`, and `case-packet.json` from `INPUT_PREFIX`, verifies the packet hashes, runs `adc run --complaint` inside the attested workload image, uploads live `events.ndjson`, and writes terminal artifacts to `OUTPUT_PREFIX`.  The exec entrypoint runs OpenClaw lawyer containers with `--openclaw-network host`, matching the verified ARB and AARD exec topology.  The service marks an attested case `completed` only after the driver verifies the attestation and extracts a readable `adc-output/run.json`.
+The attested driver packages the complaint and linked local files into a deterministic case packet before it starts the exec AMI.  The exec container downloads `auth.json`, `keys.sh`, `case.tar.gz`, and `case-packet.json` from `INPUT_PREFIX`, verifies the packet hashes, runs `adc run --complaint` inside the attested workload image, uploads live `events.ndjson`, and writes terminal artifacts to `OUTPUT_PREFIX`.  The exec entrypoint passes `--openclaw-network host` for OpenClaw lawyer containers, matching the verified ARB and AARD exec topology.  Attested lawyers use the `adc run` default agent, Pi.  The service marks an attested case `completed` only after the driver verifies the attestation and extracts a readable `adc-output/run.json`.
 
 Start the service with attested defaults when callers should not repeat the driver path, S3 roots, AMI id, and PCR values in every request.  The service flags correspond to the lower-level `tools/run-adc-attested.py` options, and request-level attestation fields can override them when needed.  [ADC Docker Image Runbook](Dockerfile.md) and [Attested ADC Dev Host Requirements](docs/attested-dev-host.md) document the image build, S3 layout, Clerk service sequence, verification procedure, and troubleshooting table.
 
@@ -500,8 +505,8 @@ curl -sS -X POST http://127.0.0.1:19870/clerk/v1/cases \
     "juror_count": 6,
     "unanimous_required": true,
     "minimum_concurring": 6,
-    "openclaw_auth": "codex",
-    "openclaw_codex_auth_path": "PATH/TO/auth.json",
+    "lawyer_auth": "codex",
+    "codex_auth_path": "PATH/TO/auth.json",
     "juror_personas": "../common/data/personas/pool.jsonl"
   }'
 ```
@@ -541,7 +546,7 @@ Case output depends on the command, but the main files are stable.  Complaint-dr
 | `digest.md` | Human-readable digest. |
 | `work-notes.ndjson` | Private role work notes sent through `send_work_notes`. |
 | `local-run.json` | `adc run` summary for local agent settings and run counts. |
-| `logs/` | `adc run` logs for MCP, OpenClaw, and Pi processes. |
+| `logs/` | `adc run` logs for MCP, OpenClaw, and Pi processes.  `logs/openclaw-ROLE-trajectory/` holds each OpenClaw lawyer's session transcript from `openclaw sessions export-trajectory`: `attempt-1` when the agent exits, and `stop` when the runner stops a running container. |
 | `service-case.json` | Service record for service-created cases. |
 | `service-logs/` | Child stdout and stderr logs for service-created cases. |
 
@@ -561,29 +566,29 @@ The certificate contains the engine-visible transition record.  `initialize_requ
 
 ## Example Flows
 
-The Makefile demo builds the binaries, signs the example source material, drafts `examples/ex1/complaint.md`, and runs `adc case`.  That path exercises complaint setup and the internal runtime.  It does not start OpenClaw lawyers or Pi jurors.
+The Makefile demo builds the binaries, signs the example source material, drafts `examples/ex1/complaint.md`, and runs `adc case`.  That path exercises complaint setup and the internal runtime.  It does not start local lawyers or Pi jurors.
 
 ```bash
 make demo
 ```
 
-Run a local full case with OpenClaw lawyers and Pi jurors:
+Run a local full case with Pi lawyers and Pi jurors:
 
 ```bash
 make build
 export OPENROUTER_API_KEY=REPLACE_WITH_KEY
 .bin/adc run \
   --complaint examples/ex1/complaint.md \
-  --out-dir out/ex1-openclaw-pi \
-  --openclaw-auth codex \
-  --openclaw-codex-auth PATH/TO/auth.json
+  --out-dir out/ex1-pi \
+  --lawyer-auth codex \
+  --codex-auth PATH/TO/auth.json
 ```
 
 Run an existing generated scenario with direct internal roles:
 
 ```bash
 .bin/adc scenario \
-  --scenario out/ex1-openclaw-pi/generated-scenario.json \
+  --scenario out/ex1-pi/generated-scenario.json \
   --output out/ex1-scenario/run.json \
   --runtime out/ex1-scenario/runtime.json \
   --events out/ex1-scenario/events.ndjson \
@@ -611,7 +616,7 @@ In another process, start MCP for those external roles:
 
 ## Troubleshooting
 
-If `adc run` exits before starting agents, first check the required files and credentials.  It requires a scenario path or complaint path, an output directory, a case id, a juror pool path, `OPENROUTER_API_KEY`, instruction templates, and either Codex auth or `OPENAI_API_KEY` for OpenClaw.  Manual lawyer mode also requires an MCP public base URL when MCP listens on a wildcard host.
+If `adc run` exits before starting agents, first check the required files and credentials.  It requires a scenario path or complaint path, an output directory, a case id, a juror pool path, `OPENROUTER_API_KEY`, instruction templates, and either Codex auth or `OPENAI_API_KEY` for local lawyers.  A local Pi lawyer with Codex auth also requires an access token that stays valid for at least 24 hours.  Manual lawyer mode also requires an MCP public base URL when MCP listens on a wildcard host.
 
 If complaint setup or `adc case-packet` fails, inspect the complaint path and linked files before changing runtime settings.  Linked local files must resolve under the complaint directory, and missing or external links prevent deterministic packet construction.  The generated `normalized-case.json`, `generated-scenario.json`, `case.tar.gz`, and `case-packet.json` identify whether the failure occurred during intake, planning, scenario generation, or packet writing.
 

@@ -1562,7 +1562,7 @@ func createTemplate(systemID string, scopeID string) string {
   "mode": "run",
   "case_id": "adc-web-YYYYMMDDHHMMSS",
   "complaint_path": "examples/ex1/complaint.md",
-  "openclaw_auth": "codex",
+  "lawyer_auth": "codex",
   "juror_personas": "../common/data/personas/pool.jsonl"
 }`
 	case "arb":
@@ -1577,7 +1577,7 @@ func createTemplate(systemID string, scopeID string) string {
   "case_id": "arb-web-YYYYMMDDHHMMSS",
   "example": "ex01",
   "out_dir": "arb-web-YYYYMMDDHHMMSS",
-  "openclaw_auth": "codex",
+  "lawyer_auth": "codex",
   "council_pool_path": "../arb/pool.jsonl"
 }`
 	case "arbd":
@@ -1592,7 +1592,7 @@ func createTemplate(systemID string, scopeID string) string {
   "case_id": "arbd-web-YYYYMMDDHHMMSS",
   "example": "ex1",
   "out_dir": "arbd-web-YYYYMMDDHHMMSS",
-  "openclaw_auth": "codex",
+  "lawyer_auth": "codex",
   "council_pool_path": "../common/data/personas/pool.jsonl"
 }`
 	default:

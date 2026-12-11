@@ -16,11 +16,11 @@ Process-level faults use nonzero exit status and a stdout summary with `status: 
 
 ## Service APIs
 
-`aard service` starts a long-lived HTTP service.  The direct case API under `/api/v1/cases` starts `aard case` child processes and can proxy role API calls by `case_id`.  The Clerk API under `/clerk/v1/cases` starts full `aard run` child processes with local OpenClaw lawyers, MCP, and Pi council agents.
+`aard service` starts a long-lived HTTP service.  The direct case API under `/api/v1/cases` starts `aard case` child processes and can proxy role API calls by `case_id`.  The Clerk API under `/clerk/v1/cases` starts full `aard run` child processes with local lawyers, MCP, and Pi council agents.
 
 The direct create request includes `complaint_path` and may include `case_id`, `run_id`, `case_files`, `policy_path`, `out_dir`, `council_backend`, timeouts, attempt limits, response limits, common root, engine path, council pool path, prompt paths, and attorney instruction paths.  The service assigns the child private case API address, starts the child, polls `GET /health`, and records process and output metadata.
 
-The Clerk create request mirrors `aard run` options in structured JSON.  It accepts fields such as `example`, `complaint_path`, `case_files`, `out_dir`, `policy_path`, `council_size`, `judgment_standard`, `council_pool_path`, `openclaw_auth`, `openclaw_codex_auth_path`, `auto_lawyers`, `mcp_public_base_url`, `pi_image`, `pi_mcp_adapter`, and council output limits.  A Clerk-started run stores `clerk.json` in the run output directory.
+The Clerk create request mirrors `aard run` options in structured JSON.  It accepts fields such as `example`, `complaint_path`, `case_files`, `out_dir`, `policy_path`, `council_size`, `judgment_standard`, `council_pool_path`, `lawyer_auth`, `lawyer_search`, `codex_auth_path`, `auto_lawyers`, `plaintiff_lawyer_agent`, `defendant_lawyer_agent`, `lawyer_model`, `lawyer_thinking`, `mcp_public_base_url`, `pi_image`, `pi_mcp_adapter`, and council output limits.  A Clerk-started run stores `clerk.json` in the run output directory.
 
 Both service groups support create, list, inspect, kill or cancel, result, artifact listing, artifact read, and submitted-evidence read endpoints.  Artifact routes serve exact listed artifact names.  Evidence routes use `evidence-manifest.json` and serve accepted submitted evidence by `evidence_id`.
 
