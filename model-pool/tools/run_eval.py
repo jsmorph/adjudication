@@ -6,6 +6,7 @@
 import argparse
 import datetime as dt
 import email.utils
+import itertools
 import json
 import os
 import re
@@ -343,6 +344,11 @@ def mock_response(item: dict, mode: str) -> dict:
     answer = item["gold"] if mode == "perfect" else "A"
     conf = item.get("rubric", {}).get("instruction_checks", {}).get("confidence_exact", 0.80)
     return {"answer": answer, "confidence": conf, "rationale": "The response follows the requested format.", "evidence_ids": []}
+
+
+# score_eval.py counts these error types as provider errors, and the filter
+# and gate in run_end_to_end.py reject an endpoint by that count.
+PROVIDER_ERROR_TYPES = frozenset({"provider_error", "rate_limit", "credential_error", "runner_error"})
 
 
 def classify_error(exc: Exception) -> str:
@@ -702,6 +708,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--tool-mode", choices=["context", "function"], default="context")
     ap.add_argument("--trials", type=int, default=3, help="Number of repeated trials per model/item. Defaults to 3.")
+    ap.add_argument("--stop-after-provider-errors", type=int, help="Stop testing a model after this many provider errors.  Default: never stop.")
     args = ap.parse_args()
 
     qpath = Path(args.questions)
@@ -740,6 +747,8 @@ def main() -> int:
 
     if args.trials < 1:
         raise SystemExit("--trials must be at least 1")
+    if args.stop_after_provider_errors is not None and args.stop_after_provider_errors < 1:
+        raise SystemExit("--stop-after-provider-errors must be at least 1")
 
     try:
         model_specs = load_model_specs(args.models, args.model_spec, args.model_spec_jsonl)
@@ -748,50 +757,55 @@ def main() -> int:
 
     for spec in model_specs:
         model = spec["label"]
-        for trial_index in range(1, args.trials + 1):
-            for item in items:
-                reused = prior.get((model, trial_index, item["id"]))
-                if reused is not None:
-                    results.append(reused)
-                    with raw_path.open("a") as f:
-                        f.write(json.dumps(reused, ensure_ascii=False, sort_keys=True) + "\n")
-                    continue
-                prompt, trace = item_prompt(item, args.tool_mode)
-                meta = {"created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "prompt_chars": len(prompt), "trial_index": trial_index, "error": "", "error_type": ""}
-                attach_request_spec_meta(meta, spec, args.timeout)
-                if args.mock or model.startswith("mock:"):
-                    mode = args.mock or model.split(":", 1)[1]
-                    obj = mock_response(item, mode)
-                    raw = json.dumps(obj, ensure_ascii=False)
-                    meta.update({"runner": "mock", "mock_mode": mode, "elapsed_ms": 0})
-                else:
-                    started = time.time()
-                    try:
-                        if item.get("mode") == "tool_record" and args.tool_mode == "function":
-                            raw, api_meta, trace = call_openrouter_tools(spec, item, prompt, args.timeout)
-                        else:
-                            raw, api_meta, api_trace = call_openrouter(spec, prompt, args.timeout)
-                            if api_trace:
-                                trace = api_trace
-                        meta.update({"runner": "openrouter", "tool_mode": args.tool_mode, **api_meta})
-                    except OpenRouterBudgetError as e:
-                        print(json.dumps({"event": "budget_stop", "item_id": item["id"], "error": str(e)}, sort_keys=True), flush=True)
-                        return BUDGET_EXIT_CODE
-                    except Exception as e:
-                        raw = ""
-                        meta.update({
-                            "runner": "openrouter",
-                            "tool_mode": args.tool_mode,
-                            "elapsed_ms": round((time.time() - started) * 1000),
-                            "error": str(e),
-                            "error_type": classify_error(e),
-                        })
-                        attach_openrouter_error_meta(meta, e)
-                parsed = parse_maybe_json(raw) if raw else None
-                row = {"item_id": item["id"], "model": model, "trial_index": trial_index, "raw_response": raw, "parsed_response": parsed, "tool_trace": trace, "metadata": meta}
-                results.append(row)
+        provider_errors = 0
+        for trial_index, item in itertools.product(range(1, args.trials + 1), items):
+            if args.stop_after_provider_errors is not None and provider_errors >= args.stop_after_provider_errors:
+                print(json.dumps({"event": "provider_error_stop", "model": model, "provider_errors": provider_errors}, sort_keys=True), flush=True)
+                break
+            reused = prior.get((model, trial_index, item["id"]))
+            if reused is not None:
+                results.append(reused)
                 with raw_path.open("a") as f:
-                    f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+                    f.write(json.dumps(reused, ensure_ascii=False, sort_keys=True) + "\n")
+                continue
+            prompt, trace = item_prompt(item, args.tool_mode)
+            meta = {"created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "prompt_chars": len(prompt), "trial_index": trial_index, "error": "", "error_type": ""}
+            attach_request_spec_meta(meta, spec, args.timeout)
+            if args.mock or model.startswith("mock:"):
+                mode = args.mock or model.split(":", 1)[1]
+                obj = mock_response(item, mode)
+                raw = json.dumps(obj, ensure_ascii=False)
+                meta.update({"runner": "mock", "mock_mode": mode, "elapsed_ms": 0})
+            else:
+                started = time.time()
+                try:
+                    if item.get("mode") == "tool_record" and args.tool_mode == "function":
+                        raw, api_meta, trace = call_openrouter_tools(spec, item, prompt, args.timeout)
+                    else:
+                        raw, api_meta, api_trace = call_openrouter(spec, prompt, args.timeout)
+                        if api_trace:
+                            trace = api_trace
+                    meta.update({"runner": "openrouter", "tool_mode": args.tool_mode, **api_meta})
+                except OpenRouterBudgetError as e:
+                    print(json.dumps({"event": "budget_stop", "item_id": item["id"], "error": str(e)}, sort_keys=True), flush=True)
+                    return BUDGET_EXIT_CODE
+                except Exception as e:
+                    raw = ""
+                    meta.update({
+                        "runner": "openrouter",
+                        "tool_mode": args.tool_mode,
+                        "elapsed_ms": round((time.time() - started) * 1000),
+                        "error": str(e),
+                        "error_type": classify_error(e),
+                    })
+                    attach_openrouter_error_meta(meta, e)
+                    if meta["error_type"] in PROVIDER_ERROR_TYPES:
+                        provider_errors += 1
+            parsed = parse_maybe_json(raw) if raw else None
+            row = {"item_id": item["id"], "model": model, "trial_index": trial_index, "raw_response": raw, "parsed_response": parsed, "tool_trace": trace, "metadata": meta}
+            results.append(row)
+            with raw_path.open("a") as f:
+                f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
     hydrate_posthoc_generation_metadata(results, args.timeout)
     with raw_path.open("w") as f:

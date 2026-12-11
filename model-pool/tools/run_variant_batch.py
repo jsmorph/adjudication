@@ -295,6 +295,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=1, help="Variants to evaluate at the same time.")
     ap.add_argument("--no-progress-timeout", type=int)
     ap.add_argument("--variant-timeout", type=int)
+    ap.add_argument("--stop-after-provider-errors", type=int, help="Passed to run_eval.py: stop testing a variant after this many provider errors.")
     args = ap.parse_args()
 
     variants_path = Path(args.variants)
@@ -428,6 +429,8 @@ def main() -> int:
             "--tool-mode",
             args.tool_mode,
         ]
+        if args.stop_after_provider_errors is not None:
+            cmd.extend(["--stop-after-provider-errors", str(args.stop_after_provider_errors)])
         result = run_command(
             cmd,
             ROOT,

@@ -60,8 +60,9 @@ The `args: must be string` case concerns the adapter argument format.  The obser
 object as well as a string is a question for the adapter rather than this
 repository.
 
-No decision taken.  These sit behind the pool refresh, since a better pool would
-reduce how often they are reached.
+No decision taken.  The pool regenerated on 2026-12-11 contains neither model,
+and each of its records voted in one Pi council replay
+(`model-pool/docs/sampling-runbook.md`).
 
 ## Design questions with no decision yet
 

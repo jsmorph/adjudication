@@ -10,6 +10,8 @@ import statistics
 import sys
 from pathlib import Path
 
+from run_eval import PROVIDER_ERROR_TYPES
+
 ROOT = Path(__file__).resolve().parents[1]
 DELIBERATION_CATEGORIES = {"basic_human_knowledge", "basic_science_quantitative", "basic_reasoning", "juror_deliberation"}
 
@@ -313,7 +315,7 @@ def summarize_model(rows: list[dict]) -> dict:
         "latency_ms_avg": mean([r.get("elapsed_ms") for r in rows]),
         "latency_ms_median": median([r.get("elapsed_ms") for r in rows]),
         "timeout_count": sum(1 for e in error_types if e == "timeout"),
-        "provider_error_count": sum(1 for e in error_types if e in {"provider_error", "rate_limit", "credential_error", "runner_error"}),
+        "provider_error_count": sum(1 for e in error_types if e in PROVIDER_ERROR_TYPES),
         "schema_violation_count": sum(1 for r in completed_rows if not r["schema_valid"]),
         "tool_call_failure_count": sum(1 for r in completed_rows if not r["tool_valid"]),
         "disallowed_tool_call_count": sum(1 for r in completed_rows if r["disallowed_tool_call"]),

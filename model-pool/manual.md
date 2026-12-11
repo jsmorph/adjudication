@@ -296,6 +296,8 @@ The batch runner accepts `--no-progress-timeout` and `--variant-timeout`.  `--ti
 
 `tools/run_eval.py` retries an OpenRouter 429 response and a 402 response with `metadata.reason` `in_flight_budget_exhausted`, up to six attempts, waiting for `Retry-After` when OpenRouter sends it and otherwise 5, 10, 20, 40, and 80 seconds ([OpenRouter limits](https://openrouter.ai/docs/api-reference/limits)).  Any other 402 means the account cannot pay for the request.  `tools/run_eval.py` and `tools/run_first_gene_inference_embeddings.py` then exit with status 75, and the batch runner starts no further variants and exits with status 75.  The interrupted variant has no progress row, so a resumed batch runs it again, and a resumed gene run reuses the records it wrote.
 
+`tools/run_eval.py --stop-after-provider-errors N` stops testing a model after its Nth provider error, an error of type `provider_error`, `rate_limit`, `credential_error`, or `runner_error`, and prints a `provider_error_stop` event.  The scorer counts the same types.  `tools/run_variant_batch.py` passes the option through.  `tools/run_end_to_end.py` sets it to 1 for the gate and to `--filter-provider-error-count` plus 1 for the eval, because the stage rejects the endpoint at that error.  Without the option, `tools/run_eval.py` runs every item.
+
 To stop a long batch run, create the `STOP` file named in the runner's JSON status output.  The runner terminates the active child process and exits without starting another variant.  Use `--resume` after inspecting `progress.jsonl` if the remaining variants should continue.
 
 The checked-in accepted endpoint set is `variants/filtered-20260529/`.  It contains 32 accepted provider endpoints from a 72-endpoint source set.  Its filter criteria are recorded in `summary.json`: `provider_error_count == 0` and `deliberation_score >= 0.90`.
@@ -445,6 +447,7 @@ If gene-response, PCA, clustering, aggregation, or pool sampling fails, check ro
 | `tools/model_inventory.py` | OpenRouter model and provider endpoint inventory |
 | `tools/run_variant_batch.py` | Provider-endpoint batch evaluation |
 | `tools/run_end_to_end.py` | Full selection procedure from root models to `pool.jsonl` |
+| `tools/council_replay_pool.sh` | Replays each pool record as a Pi council member against a saved AAR council turn; see the sampling runbook |
 | `tools/run_first_gene_inference_embeddings.py` | Gene completion and embedding collection |
 | `tools/run_embedding_pca.py` | PCA reduction for embedded gene responses |
 | `tools/run_gene_pca_clustering.py` | Per-gene K-means clustering |

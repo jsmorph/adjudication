@@ -294,6 +294,7 @@ def run_batch(
     questions_path: Path,
     out_dir: Path,
     tool_mode: str,
+    stop_after_provider_errors: int,
     commands_path: Path,
 ) -> Path:
     if stage_done(out_dir / "summary.json", args.resume):
@@ -320,6 +321,8 @@ def run_batch(
         str(args.jobs),
         "--no-progress-timeout",
         str(args.eval_no_progress_timeout),
+        "--stop-after-provider-errors",
+        str(stop_after_provider_errors),
     ]
     if args.eval_variant_timeout is not None:
         cmd.extend(["--variant-timeout", str(args.eval_variant_timeout)])
@@ -330,10 +333,10 @@ def run_batch(
 def gate_failure(row: dict[str, Any], expected_rows: int) -> str | None:
     if int_field(row, "run_exit_code") != 0 or row.get("variant_status") != "scored":
         return f"variant_status:{row.get('variant_status')}"
-    if int_field(row, "n") != expected_rows or int_field(row, "completed_count") != expected_rows:
-        return f"completed:{row.get('completed_count')}/{expected_rows}"
     if int_field(row, "provider_error_count") != 0:
         return f"provider_error_count:{row.get('provider_error_count')}"
+    if int_field(row, "n") != expected_rows or int_field(row, "completed_count") != expected_rows:
+        return f"completed:{row.get('completed_count')}/{expected_rows}"
     if int_field(row, "tool_call_failure_count") != 0:
         return f"tool_call_failure_count:{row.get('tool_call_failure_count')}"
     return None
@@ -1002,6 +1005,8 @@ def main(argv: list[str]) -> int:
             gate_questions,
             run_dir / "gate",
             "function",
+            # The gate rejects any provider error, so the first one ends the variant.
+            1,
             commands_path,
         )
         gated_dir = select_gated(args, run_dir, prefilter_dir, gate_dir, gate_questions)
@@ -1016,6 +1021,8 @@ def main(argv: list[str]) -> int:
             core_questions,
             run_dir / "eval",
             "context",
+            # One error past the filter's allowed count decides the variant.
+            args.filter_provider_error_count + 1,
             commands_path,
         )
         if should_stop(args, "eval"):
